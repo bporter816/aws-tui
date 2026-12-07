@@ -1,0 +1,446 @@
+# ElastiCache: replication groups (Valkey / Redis OSS) with their shards and
+# nodes, cache clusters (every node, and Memcached clusters), serverless
+# caches, subnet and parameter groups, snapshots, users and user groups,
+# events, service updates and reserved nodes. Links out to EC2 (VPC, subnets,
+# security groups), KMS and CloudWatch Logs; EC2 and KMS link back.
+#
+# A replication group's subnet group and security groups live on its member
+# clusters, not on the group, so they're reached through Nodes › Cluster.
+# DescribeCacheClusters can't filter by replication group, so the group's
+# clusters are a client-side join.
+service: elasticache
+title: ElastiCache
+tags:
+  op: ListTagsForResource
+  params: {ResourceName: $.ARN}
+  items: TagList
+
+resources:
+  ReplicationGroup:
+    title: Replication Groups
+    id: ReplicationGroupId
+    list: {op: DescribeReplicationGroups, items: ReplicationGroups}
+    enter: Nodes
+    lookup:
+      pattern: '^arn:aws[a-z-]*:elasticache:[^:]+:\d+:replicationgroup:(?P<id>.+)$'
+      params: {ReplicationGroupId: $ctx.id}
+    columns:
+      ID: ReplicationGroupId
+      Status: title(Status)
+      Engine: title(Engine)
+      Node Type: CacheNodeType
+      Cluster Mode: title(ClusterMode)
+      Shards: length(NodeGroups)
+      Nodes: length(MemberClusters)
+      Multi-AZ: title(MultiAZ)
+      Description: Description
+    relations:
+      Nodes:          {to: Member, key: n, params: {ReplicationGroupId: $.ReplicationGroupId}}
+      Shards:         {to: Shard, key: s, params: {ReplicationGroupId: $.ReplicationGroupId}}
+      Cache Clusters: {to: CacheCluster, key: C, match: {ReplicationGroupId: $.ReplicationGroupId}}
+      Snapshots:      {to: Snapshot, key: S, params: {ReplicationGroupId: $.ReplicationGroupId}}
+      User Groups:    {to: UserGroup, key: U, match: {UserGroupId: $.UserGroupIds}}
+      KMS Key:        {to: kms.KeyDetail, key: K, params: {KeyId: $.KmsKeyId}}
+      Log Groups:
+        to: logs.LogGroup
+        key: L
+        match: {logGroupName: "$.LogDeliveryConfigurations[].DestinationDetails.CloudWatchLogsDetails.LogGroup"}
+      Events:
+        to: Event
+        key: E
+        params: {SourceIdentifier: $.ReplicationGroupId, SourceType: replication-group}
+      Update Actions: {to: UpdateAction, key: u, params: {ReplicationGroupIds: [$.ReplicationGroupId]}}
+    panels:
+      Details:
+        key: c
+        op: DescribeReplicationGroups
+        params: {ReplicationGroupId: $.ReplicationGroupId}
+        rows:
+          ARN:                {path: "ReplicationGroups[0].ARN"}
+          Status:             {path: "ReplicationGroups[0].Status"}
+          Engine:             {path: "ReplicationGroups[0].Engine"}
+          Node Type:          {path: "ReplicationGroups[0].CacheNodeType"}
+          Cluster Mode:       {path: "ReplicationGroups[0].ClusterMode"}
+          # Cluster mode enabled: one configuration endpoint. Disabled: primary + reader.
+          Configuration Endpoint: {path: "ReplicationGroups[0].ConfigurationEndpoint.Address", default: none}
+          Primary Endpoint:   {path: "ReplicationGroups[0].NodeGroups[0].PrimaryEndpoint.Address", default: none}
+          Reader Endpoint:    {path: "ReplicationGroups[0].NodeGroups[0].ReaderEndpoint.Address", default: none}
+          Port:               {path: "ReplicationGroups[0].ConfigurationEndpoint.Port || ReplicationGroups[0].NodeGroups[0].PrimaryEndpoint.Port"}
+          Automatic Failover: {path: "ReplicationGroups[0].AutomaticFailover"}
+          Multi-AZ:           {path: "ReplicationGroups[0].MultiAZ"}
+          Transit Encryption: {path: "ReplicationGroups[0].TransitEncryptionEnabled"}
+          Transit Mode:       {path: "ReplicationGroups[0].TransitEncryptionMode"}
+          At-Rest Encryption: {path: "ReplicationGroups[0].AtRestEncryptionEnabled"}
+          KMS Key:            {path: "ReplicationGroups[0].KmsKeyId", default: AWS owned key}
+          Auth Token:         {path: "ReplicationGroups[0].AuthTokenEnabled"}
+          User Groups:        {path: "ReplicationGroups[0].UserGroupIds", default: none}
+          Snapshot Retention (days): {path: "ReplicationGroups[0].SnapshotRetentionLimit"}
+          Snapshot Window:    {path: "ReplicationGroups[0].SnapshotWindow"}
+          Snapshotting Node:  {path: "ReplicationGroups[0].SnapshottingClusterId"}
+          Data Tiering:       {path: "ReplicationGroups[0].DataTiering"}
+          Network Type:       {path: "ReplicationGroups[0].NetworkType"}
+          Global Datastore:   {path: "ReplicationGroups[0].GlobalReplicationGroupInfo.GlobalReplicationGroupId", default: none}
+          Log Delivery:       {path: "ReplicationGroups[0].LogDeliveryConfigurations[].join(' → ', [LogType, DestinationType])", default: none}
+          Created:            {path: "ReplicationGroups[0].ReplicationGroupCreateTime"}
+    tags: true
+
+  # Node groups. Cluster mode disabled has exactly one; enabled has one per
+  # slot range.
+  Shard:
+    title: Shards
+    root: false
+    id: NodeGroupId
+    list: {op: DescribeReplicationGroups, items: "ReplicationGroups[0].NodeGroups"}
+    enter: Nodes
+    columns:
+      ID: NodeGroupId
+      Status: title(Status)
+      Slots: Slots
+      Nodes: length(NodeGroupMembers)
+      Primary Endpoint: PrimaryEndpoint.Address
+      Reader Endpoint: ReaderEndpoint.Address
+    relations:
+      Nodes:
+        to: Member
+        key: n
+        params: {ReplicationGroupId: $ctx.ReplicationGroupId}
+        match: {CacheClusterId: "$.NodeGroupMembers[].CacheClusterId"}
+      Replication Group: {to: ReplicationGroup, key: R, params: {ReplicationGroupId: $ctx.ReplicationGroupId}}
+
+  # The nodes of a replication group as the group sees them: role and read
+  # endpoint. Enter opens the node's cache cluster record.
+  Member:
+    title: Nodes
+    root: false
+    id: CacheClusterId
+    list: {op: DescribeReplicationGroups, items: "ReplicationGroups[0].NodeGroups[].NodeGroupMembers[]"}
+    enter: Cluster
+    columns:
+      Node: CacheClusterId
+      Role: title(CurrentRole)
+      AZ: PreferredAvailabilityZone
+      Endpoint: ReadEndpoint.Address
+      Port: ReadEndpoint.Port
+    relations:
+      Cluster: {to: CacheCluster, key: C, params: {CacheClusterId: $.CacheClusterId}}
+      Replication Group: {to: ReplicationGroup, key: R, params: {ReplicationGroupId: $ctx.ReplicationGroupId}}
+
+  # Every cache cluster: Memcached clusters, standalone Redis OSS nodes and
+  # the members of replication groups.
+  CacheCluster:
+    title: Cache Clusters
+    id: CacheClusterId
+    list: {op: DescribeCacheClusters, items: CacheClusters}
+    lookup:
+      pattern: '^arn:aws[a-z-]*:elasticache:[^:]+:\d+:cluster:(?P<id>.+)$'
+      params: {CacheClusterId: $ctx.id}
+    columns:
+      ID: CacheClusterId
+      Status: title(CacheClusterStatus)
+      Engine: title(Engine)
+      Version: EngineVersion
+      Node Type: CacheNodeType
+      Nodes: NumCacheNodes
+      AZ: PreferredAvailabilityZone
+      Replication Group: ReplicationGroupId
+      Created: CacheClusterCreateTime
+    relations:
+      Nodes:             {to: CacheNode, key: n, params: {CacheClusterId: $.CacheClusterId, ShowCacheNodeInfo: true}}
+      Replication Group: {to: ReplicationGroup, key: R, params: {ReplicationGroupId: $.ReplicationGroupId}}
+      Subnet Group:      {to: SubnetGroup, key: N, params: {CacheSubnetGroupName: $.CacheSubnetGroupName}}
+      Security Groups:   {to: ec2.SecurityGroup, key: G, params: {GroupIds: "$.SecurityGroups[].SecurityGroupId"}}
+      Parameter Group:   {to: ParameterGroup, key: P, params: {CacheParameterGroupName: $.CacheParameterGroup.CacheParameterGroupName}}
+      Snapshots:         {to: Snapshot, key: S, params: {CacheClusterId: $.CacheClusterId}}
+      Log Groups:
+        to: logs.LogGroup
+        key: L
+        match: {logGroupName: "$.LogDeliveryConfigurations[].DestinationDetails.CloudWatchLogsDetails.LogGroup"}
+      Events:
+        to: Event
+        key: E
+        params: {SourceIdentifier: $.CacheClusterId, SourceType: cache-cluster}
+      Update Actions:    {to: UpdateAction, key: u, params: {CacheClusterIds: [$.CacheClusterId]}}
+    panels:
+      Details:
+        key: c
+        op: DescribeCacheClusters
+        params: {CacheClusterId: $.CacheClusterId, ShowCacheNodeInfo: true}
+        rows:
+          ARN:                {path: "CacheClusters[0].ARN"}
+          Status:             {path: "CacheClusters[0].CacheClusterStatus"}
+          Engine:             {path: "join(' ', [CacheClusters[0].Engine, CacheClusters[0].EngineVersion || ''])"}
+          Node Type:          {path: "CacheClusters[0].CacheNodeType"}
+          # Memcached has a configuration endpoint; Redis OSS nodes are reached per node.
+          Configuration Endpoint: {path: "CacheClusters[0].ConfigurationEndpoint.Address", default: none}
+          Node Endpoints:     {path: "CacheClusters[0].CacheNodes[].Endpoint.Address"}
+          AZ Mode:            {path: "CacheClusters[0].PreferredAvailabilityZone"}
+          Subnet Group:       {path: "CacheClusters[0].CacheSubnetGroupName"}
+          Security Groups:    {path: "CacheClusters[0].SecurityGroups[].SecurityGroupId", default: none}
+          Parameter Group:    {path: "CacheClusters[0].CacheParameterGroup.CacheParameterGroupName"}
+          Parameter Status:   {path: "CacheClusters[0].CacheParameterGroup.ParameterApplyStatus"}
+          Transit Encryption: {path: "CacheClusters[0].TransitEncryptionEnabled"}
+          At-Rest Encryption: {path: "CacheClusters[0].AtRestEncryptionEnabled"}
+          Auth Token:         {path: "CacheClusters[0].AuthTokenEnabled"}
+          Maintenance Window: {path: "CacheClusters[0].PreferredMaintenanceWindow"}
+          Snapshot Retention (days): {path: "CacheClusters[0].SnapshotRetentionLimit"}
+          Snapshot Window:    {path: "CacheClusters[0].SnapshotWindow"}
+          Auto Minor Upgrade: {path: "CacheClusters[0].AutoMinorVersionUpgrade"}
+          Notification Topic: {path: "CacheClusters[0].NotificationConfiguration.TopicArn", default: none}
+          Network Type:       {path: "CacheClusters[0].NetworkType"}
+          Created:            {path: "CacheClusters[0].CacheClusterCreateTime"}
+    tags: true
+
+  CacheNode:
+    title: Nodes
+    root: false
+    id: CacheNodeId
+    list: {op: DescribeCacheClusters, items: "CacheClusters[0].CacheNodes"}
+    columns:
+      ID: CacheNodeId
+      Status: title(CacheNodeStatus)
+      AZ: CustomerAvailabilityZone
+      Endpoint: Endpoint.Address
+      Port: Endpoint.Port
+      Parameters: title(ParameterGroupStatus)
+      Created: CacheNodeCreateTime
+    relations:
+      Cluster: {to: CacheCluster, key: C, params: {CacheClusterId: $ctx.CacheClusterId}}
+
+  ServerlessCache:
+    title: Serverless Caches
+    id: ServerlessCacheName
+    list: {op: DescribeServerlessCaches, items: ServerlessCaches}
+    lookup:
+      pattern: '^arn:aws[a-z-]*:elasticache:[^:]+:\d+:serverlesscache:(?P<name>.+)$'
+      params: {ServerlessCacheName: $ctx.name}
+    columns:
+      Name: ServerlessCacheName
+      Status: title(Status)
+      Engine: title(Engine)
+      Version: FullEngineVersion
+      Endpoint: Endpoint.Address
+      Max Data (GB): CacheUsageLimits.DataStorage.Maximum
+      Max ECPU/s: CacheUsageLimits.ECPUPerSecond.Maximum
+      Created: CreateTime
+    relations:
+      Subnets:         {to: ec2.Subnet, key: s, params: {SubnetIds: $.SubnetIds}}
+      Security Groups: {to: ec2.SecurityGroup, key: G, params: {GroupIds: $.SecurityGroupIds}}
+      KMS Key:         {to: kms.KeyDetail, key: K, params: {KeyId: $.KmsKeyId}}
+      User Group:      {to: UserGroup, key: U, params: {UserGroupId: $.UserGroupId}}
+      Events:
+        to: Event
+        key: E
+        params: {SourceIdentifier: $.ServerlessCacheName, SourceType: serverless-cache}
+    tags: true
+
+  SubnetGroup:
+    title: Subnet Groups
+    id: CacheSubnetGroupName
+    list: {op: DescribeCacheSubnetGroups, items: CacheSubnetGroups}
+    lookup:
+      pattern: '^arn:aws[a-z-]*:elasticache:[^:]+:\d+:subnetgroup:(?P<name>.+)$'
+      params: {CacheSubnetGroupName: $ctx.name}
+    columns:
+      Name: CacheSubnetGroupName
+      VPC: VpcId
+      Subnets: length(Subnets)
+      Network Types: SupportedNetworkTypes
+      Description: CacheSubnetGroupDescription
+    relations:
+      VPC:            {to: ec2.Vpc, key: v, params: {VpcIds: [$.VpcId]}}
+      Subnets:        {to: ec2.Subnet, key: s, params: {SubnetIds: "$.Subnets[].SubnetIdentifier"}}
+      Cache Clusters: {to: CacheCluster, key: C, match: {CacheSubnetGroupName: $.CacheSubnetGroupName}}
+    tags: true
+
+  ParameterGroup:
+    title: Parameter Groups
+    id: CacheParameterGroupName
+    list: {op: DescribeCacheParameterGroups, items: CacheParameterGroups}
+    enter: Parameters
+    lookup:
+      pattern: '^arn:aws[a-z-]*:elasticache:[^:]+:\d+:parametergroup:(?P<name>.+)$'
+      params: {CacheParameterGroupName: $ctx.name}
+    columns:
+      Name: CacheParameterGroupName
+      Family: CacheParameterGroupFamily
+      Global: IsGlobal
+      Description: Description
+    relations:
+      Parameters:     {to: Parameter, key: p, params: {CacheParameterGroupName: $.CacheParameterGroupName}}
+      Cache Clusters: {to: CacheCluster, key: C, match: {CacheParameterGroup.CacheParameterGroupName: $.CacheParameterGroupName}}
+      Events:
+        to: Event
+        key: E
+        params: {SourceIdentifier: $.CacheParameterGroupName, SourceType: cache-parameter-group}
+    tags: true
+
+  Parameter:
+    title: Parameters
+    root: false
+    id: ParameterName
+    list: {op: DescribeCacheParameters, items: Parameters}
+    columns:
+      Name: ParameterName
+      Value: ParameterValue
+      Allowed Values: AllowedValues
+      Type: DataType
+      Modifiable: IsModifiable
+      Change Type: ChangeType
+      Source: Source
+      Description: Description
+
+  Snapshot:
+    title: Snapshots
+    id: SnapshotName
+    list: {op: DescribeSnapshots, items: Snapshots}
+    lookup:
+      pattern: '^arn:aws[a-z-]*:elasticache:[^:]+:\d+:snapshot:(?P<name>.+)$'
+      params: {SnapshotName: $ctx.name}
+    columns:
+      Name: SnapshotName
+      Source: "ReplicationGroupId || CacheClusterId"
+      Type: title(SnapshotSource)
+      Status: title(SnapshotStatus)
+      Engine: "join(' ', [Engine, EngineVersion || ''])"
+      Node Type: CacheNodeType
+      Shards: NumNodeGroups
+      Size: "NodeSnapshots[].CacheSize"
+      Created: "NodeSnapshots[0].SnapshotCreateTime"
+    relations:
+      Replication Group: {to: ReplicationGroup, key: R, params: {ReplicationGroupId: $.ReplicationGroupId}}
+      Cache Cluster:     {to: CacheCluster, key: C, params: {CacheClusterId: $.CacheClusterId}}
+      Subnet Group:      {to: SubnetGroup, key: N, params: {CacheSubnetGroupName: $.CacheSubnetGroupName}}
+      KMS Key:           {to: kms.KeyDetail, key: K, params: {KeyId: $.KmsKeyId}}
+      VPC:               {to: ec2.Vpc, key: v, params: {VpcIds: [$.VpcId]}}
+    tags: true
+
+  User:
+    title: Users
+    id: UserId
+    label: UserName
+    list: {op: DescribeUsers, items: Users}
+    lookup:
+      pattern: '^arn:aws[a-z-]*:elasticache:[^:]+:\d+:user:(?P<id>.+)$'
+      params: {UserId: $ctx.id}
+    columns:
+      ID: UserId
+      Name: UserName
+      Engine: title(Engine)
+      Status: title(Status)
+      Auth: Authentication.Type
+      Access String: AccessString
+      User Groups: UserGroupIds
+    relations:
+      User Groups: {to: UserGroup, key: U, match: {UserGroupId: $.UserGroupIds}}
+    tags: true
+
+  UserGroup:
+    title: User Groups
+    id: UserGroupId
+    list: {op: DescribeUserGroups, items: UserGroups}
+    enter: Users
+    lookup:
+      pattern: '^arn:aws[a-z-]*:elasticache:[^:]+:\d+:usergroup:(?P<id>.+)$'
+      params: {UserGroupId: $ctx.id}
+    columns:
+      ID: UserGroupId
+      Status: title(Status)
+      Engine: title(Engine)
+      Users: UserIds
+      Replication Groups: ReplicationGroups
+      Serverless Caches: ServerlessCaches
+    relations:
+      Users:              {to: User, key: u, match: {UserId: $.UserIds}}
+      Replication Groups: {to: ReplicationGroup, key: R, match: {ReplicationGroupId: $.ReplicationGroups}}
+      Serverless Caches:  {to: ServerlessCache, key: L, match: {ServerlessCacheName: $.ServerlessCaches}}
+    tags: true
+
+  # The last 14 days (the most ElastiCache keeps).
+  Event:
+    title: Events
+    id: "[Date, SourceIdentifier, Message]"
+    label: Message
+    list:
+      op: DescribeEvents
+      items: Events
+      params: {Duration: 20160}  # minutes
+    columns:
+      Date: Date
+      Source: SourceIdentifier
+      Type: SourceType
+      Message: Message
+    relations:
+      Replication Group:
+        to: ReplicationGroup
+        key: R
+        params: {ReplicationGroupId: $.SourceIdentifier}
+        when: "SourceType == 'replication-group'"
+      Cache Cluster:
+        to: CacheCluster
+        key: C
+        params: {CacheClusterId: $.SourceIdentifier}
+        when: "SourceType == 'cache-cluster'"
+      Serverless Cache:
+        to: ServerlessCache
+        key: L
+        params: {ServerlessCacheName: $.SourceIdentifier}
+        when: "SourceType == 'serverless-cache'"
+      Parameter Group:
+        to: ParameterGroup
+        key: P
+        params: {CacheParameterGroupName: $.SourceIdentifier}
+        when: "SourceType == 'cache-parameter-group'"
+
+  ServiceUpdate:
+    title: Service Updates
+    id: ServiceUpdateName
+    list: {op: DescribeServiceUpdates, items: ServiceUpdates}
+    enter: Update Actions
+    columns:
+      Name: ServiceUpdateName
+      Engine: "join(' ', [Engine || '', EngineVersion || ''])"
+      Type: title(ServiceUpdateType)
+      Severity: title(ServiceUpdateSeverity)
+      Status: title(ServiceUpdateStatus)
+      Released: ServiceUpdateReleaseDate
+      Apply By: ServiceUpdateRecommendedApplyByDate
+      Auto Apply: AutoUpdateAfterRecommendedApplyByDate
+    relations:
+      Update Actions: {to: UpdateAction, key: u, params: {ServiceUpdateName: $.ServiceUpdateName}}
+    documents:
+      Description: {key: v, path: ServiceUpdateDescription}
+
+  # A service update's status on one replication group or cache cluster.
+  UpdateAction:
+    title: Update Actions
+    root: false
+    id: "[ServiceUpdateName, ReplicationGroupId || CacheClusterId]"
+    label: "ReplicationGroupId || CacheClusterId"
+    list: {op: DescribeUpdateActions, items: UpdateActions}
+    columns:
+      Service Update: ServiceUpdateName
+      Resource: "ReplicationGroupId || CacheClusterId"
+      Status: title(UpdateActionStatus)
+      Severity: title(ServiceUpdateSeverity)
+      Nodes Updated: NodesUpdated
+      Apply By: ServiceUpdateRecommendedApplyByDate
+      SLA Met: SlaMet
+    relations:
+      Service Update:    {to: ServiceUpdate, key: U, params: {ServiceUpdateName: $.ServiceUpdateName}}
+      Replication Group: {to: ReplicationGroup, key: R, params: {ReplicationGroupId: $.ReplicationGroupId}}
+      Cache Cluster:     {to: CacheCluster, key: C, params: {CacheClusterId: $.CacheClusterId}}
+
+  ReservedNode:
+    title: Reserved Nodes
+    id: ReservedCacheNodeId
+    list: {op: DescribeReservedCacheNodes, items: ReservedCacheNodes}
+    columns:
+      ID: ReservedCacheNodeId
+      Offering: OfferingType
+      Engine: ProductDescription
+      Node Type: CacheNodeType
+      Nodes: CacheNodeCount
+      State: title(State)
+      Start: StartTime
+      Duration (s): Duration
+    tags: {op: ListTagsForResource, params: {ResourceName: $.ReservationARN}, items: TagList}

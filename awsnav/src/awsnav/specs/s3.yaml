@@ -1,0 +1,272 @@
+# S3: buckets, a folder-style object browser, versions, bucket configuration.
+#
+# Objects don't carry their bucket name, so object-level calls read it from
+# the context of the listing they came from: $ctx.Bucket.
+service: s3
+title: S3
+tags:
+  op: GetBucketTagging
+  params: {Bucket: $.Name}
+  items: TagSet
+  empty_on: [NoSuchTagSet]
+
+resources:
+  Bucket:
+    title: Buckets
+    id: Name
+    list: {op: ListBuckets, items: Buckets}
+    enter: Objects
+    lookup:
+      pattern: '^(?:arn:aws[a-z-]*:s3:::|s3://)(?P<bucket>[a-z0-9][a-z0-9.-]+)/?$'
+      params: {Prefix: $ctx.bucket}
+      match: {Name: $ctx.bucket}
+    columns:
+      Name: Name
+      Region: BucketRegion
+      Created: CreationDate
+    relations:
+      Objects:           {to: Object, key: o, params: {Bucket: $.Name, Delimiter: /}}
+      Lifecycle Rules:   {to: LifecycleRule, key: L, params: {Bucket: $.Name}}
+      CORS Rules:        {to: CorsRule, key: c, params: {Bucket: $.Name}}
+      Replication Rules: {to: ReplicationRule, key: R, params: {Bucket: $.Name}}
+      Notifications:     {to: Notification, key: n, params: {Bucket: $.Name}}
+      Multipart Uploads: {to: MultipartUpload, key: u, params: {Bucket: $.Name}}
+      # Distributions with an origin on this bucket's REST or website endpoint.
+      Distributions:
+        to: cloudfront.Distribution
+        key: D
+        match: {"Origins.Items[?contains(DomainName, '.s3')].split(DomainName, '.s3')[0]": $.Name}
+    documents:
+      Bucket Policy:
+        key: p
+        op: GetBucketPolicy
+        params: {Bucket: $.Name}
+        path: Policy
+        format: json
+        empty_on: [NoSuchBucketPolicy]
+    panels:
+      Properties:
+        key: P
+        params: {Bucket: $.Name}
+        rows:
+          Region:                {op: GetBucketLocation, path: "LocationConstraint || 'us-east-1'"}
+          Versioning:            {op: GetBucketVersioning, path: Status, default: Disabled}
+          MFA Delete:            {op: GetBucketVersioning, path: MFADelete, default: Disabled}
+          Default Encryption:
+            op: GetBucketEncryption
+            path: "ServerSideEncryptionConfiguration.Rules[0].ApplyServerSideEncryptionByDefault.SSEAlgorithm"
+            default: None
+            empty_on: [ServerSideEncryptionConfigurationNotFoundError]
+          KMS Key:
+            op: GetBucketEncryption
+            path: "ServerSideEncryptionConfiguration.Rules[0].ApplyServerSideEncryptionByDefault.KMSMasterKeyID"
+            empty_on: [ServerSideEncryptionConfigurationNotFoundError]
+          Bucket Key:
+            op: GetBucketEncryption
+            path: "ServerSideEncryptionConfiguration.Rules[0].BucketKeyEnabled"
+            empty_on: [ServerSideEncryptionConfigurationNotFoundError]
+          Policy Is Public:
+            op: GetBucketPolicyStatus
+            path: PolicyStatus.IsPublic
+            default: no policy
+            empty_on: [NoSuchBucketPolicy]
+          Block Public ACLs:
+            op: GetPublicAccessBlock
+            path: PublicAccessBlockConfiguration.BlockPublicAcls
+            default: not configured
+            empty_on: [NoSuchPublicAccessBlockConfiguration]
+          Ignore Public ACLs:
+            op: GetPublicAccessBlock
+            path: PublicAccessBlockConfiguration.IgnorePublicAcls
+            default: not configured
+            empty_on: [NoSuchPublicAccessBlockConfiguration]
+          Block Public Policy:
+            op: GetPublicAccessBlock
+            path: PublicAccessBlockConfiguration.BlockPublicPolicy
+            default: not configured
+            empty_on: [NoSuchPublicAccessBlockConfiguration]
+          Restrict Public Buckets:
+            op: GetPublicAccessBlock
+            path: PublicAccessBlockConfiguration.RestrictPublicBuckets
+            default: not configured
+            empty_on: [NoSuchPublicAccessBlockConfiguration]
+          Object Ownership:
+            op: GetBucketOwnershipControls
+            path: "OwnershipControls.Rules[0].ObjectOwnership"
+            default: not configured
+            empty_on: [OwnershipControlsNotFoundError]
+          Object Lock:
+            op: GetObjectLockConfiguration
+            path: ObjectLockConfiguration.ObjectLockEnabled
+            default: Disabled
+            empty_on: [ObjectLockConfigurationNotFoundError]
+          Static Website:
+            op: GetBucketWebsite
+            path: "IndexDocument.Suffix && join('', ['index: ', IndexDocument.Suffix])"
+            default: Disabled
+            empty_on: [NoSuchWebsiteConfiguration]
+          Access Logging:
+            op: GetBucketLogging
+            path: "LoggingEnabled && join('', ['s3://', LoggingEnabled.TargetBucket, '/', LoggingEnabled.TargetPrefix || ''])"
+            default: Disabled
+          Transfer Acceleration: {op: GetBucketAccelerateConfiguration, path: Status, default: Disabled}
+          Requester Pays:        {op: GetBucketRequestPayment, path: Payer}
+    tags: true
+
+  Object:
+    title: Objects
+    root: false
+    # One listing level: folders (CommonPrefixes) and objects (Contents) in one table.
+    id: "Prefix || Key"
+    label: "basename(Prefix || Key)"
+    list:
+      op: ListObjectsV2
+      items: "[CommonPrefixes || `[]`, Contents[?!ends_with(Key, '/')] || `[]`][]"
+    enter: Open  # folders open; objects (no Prefix) fall back to the detail view
+    lookup:
+      pattern: '^s3://(?P<bucket>[a-z0-9][a-z0-9.-]+)/(?P<prefix>.+)$'
+      params: {Bucket: $ctx.bucket, Prefix: $ctx.prefix, Delimiter: /}
+    columns:
+      Name: "basename(Prefix || Key)"
+      Size: human_size(Size)
+      Last Modified: LastModified
+      Storage Class: title(StorageClass)
+    relations:
+      Open:     {to: Object, params: {Bucket: $ctx.Bucket, Prefix: $.Prefix, Delimiter: /}, crumb: item}
+      # Prefix narrows server-side; match drops "a.txt.bak" when looking at "a.txt".
+      Versions: {to: ObjectVersion, key: V, params: {Bucket: $ctx.Bucket, Prefix: $.Key}, match: {Key: $.Key}}
+      Bucket:   {to: Bucket, key: b, params: {Prefix: $ctx.Bucket}, match: {Name: $ctx.Bucket}}
+    documents:
+      Contents:
+        key: v
+        op: GetObject
+        params: {Bucket: $ctx.Bucket, Key: $.Key}
+        path: Body
+        format: auto
+        filename: Key
+        range: 1048576
+        empty_on: [InvalidRange]  # ranged GET of a 0-byte object
+    panels:
+      Metadata:
+        key: m
+        when: Key
+        op: HeadObject
+        params: {Bucket: $ctx.Bucket, Key: $.Key}
+        rows:
+          Content Type:        {path: ContentType}
+          Size:                {path: human_size(ContentLength)}
+          Last Modified:       {path: LastModified}
+          ETag:                {path: ETag}
+          Storage Class:       {path: StorageClass, default: STANDARD}
+          Encryption:          {path: ServerSideEncryption}
+          KMS Key:             {path: SSEKMSKeyId}
+          Version:             {path: VersionId}
+          Cache Control:       {path: CacheControl}
+          Content Encoding:    {path: ContentEncoding}
+          Content Disposition: {path: ContentDisposition}
+          Metadata:            {path: Metadata}
+    tags:
+      op: GetObjectTagging
+      params: {Bucket: $ctx.Bucket, Key: $.Key}
+      items: TagSet
+
+  ObjectVersion:
+    title: Versions
+    root: false
+    id: VersionId
+    list:
+      op: ListObjectVersions
+      items: "[Versions || `[]`, DeleteMarkers || `[]`][]"
+    columns:
+      Version ID: VersionId
+      Latest: IsLatest
+      Kind: "ETag && 'Version' || 'Delete marker'"
+      Size: human_size(Size)
+      Last Modified: LastModified
+    documents:
+      Contents:
+        key: v
+        when: ETag  # delete markers have no content
+        op: GetObject
+        params: {Bucket: $ctx.Bucket, Key: $.Key, VersionId: $.VersionId}
+        path: Body
+        format: auto
+        filename: Key
+        range: 1048576
+        empty_on: [InvalidRange]
+    tags:
+      op: GetObjectTagging
+      params: {Bucket: $ctx.Bucket, Key: $.Key, VersionId: $.VersionId}
+      items: TagSet
+
+  LifecycleRule:
+    title: Lifecycle Rules
+    root: false
+    id: ID
+    list: {op: GetBucketLifecycleConfiguration, items: Rules, empty_on: [NoSuchLifecycleConfiguration]}
+    columns:
+      ID: ID
+      Status: Status
+      Prefix: "Filter.Prefix || Filter.And.Prefix || Prefix"
+      Expire (days): Expiration.Days
+      Transitions: "Transitions[].StorageClass"
+      Noncurrent Expire (days): NoncurrentVersionExpiration.NoncurrentDays
+      Abort Uploads (days): AbortIncompleteMultipartUpload.DaysAfterInitiation
+
+  CorsRule:
+    title: CORS Rules
+    root: false
+    id: "ID || join(',', AllowedOrigins)"
+    list: {op: GetBucketCors, items: CORSRules, empty_on: [NoSuchCORSConfiguration]}
+    columns:
+      ID: ID
+      Methods: AllowedMethods
+      Origins: AllowedOrigins
+      Allowed Headers: AllowedHeaders
+      Expose Headers: ExposeHeaders
+      Max Age (s): MaxAgeSeconds
+
+  ReplicationRule:
+    title: Replication Rules
+    root: false
+    id: ID
+    list:
+      op: GetBucketReplication
+      items: ReplicationConfiguration.Rules
+      empty_on: [ReplicationConfigurationNotFoundError]
+    columns:
+      ID: ID
+      Status: Status
+      Priority: Priority
+      Prefix: "Filter.Prefix || Prefix"
+      Destination: Destination.Bucket   # a bucket ARN: a link in the detail view
+      Storage Class: Destination.StorageClass
+
+  Notification:
+    title: Event Notifications
+    root: false
+    id: Id
+    list:
+      op: GetBucketNotificationConfiguration
+      # Three differently shaped lists reshaped into one table.
+      items: >-
+        [TopicConfigurations[].{Id: Id, Type: 'SNS', Target: TopicArn, Events: Events} || `[]`,
+         QueueConfigurations[].{Id: Id, Type: 'SQS', Target: QueueArn, Events: Events} || `[]`,
+         LambdaFunctionConfigurations[].{Id: Id, Type: 'Lambda', Target: LambdaFunctionArn, Events: Events} || `[]`][]
+    columns:
+      ID: Id
+      Type: Type
+      Target: Target
+      Events: Events
+
+  MultipartUpload:
+    title: Multipart Uploads
+    root: false
+    id: UploadId
+    label: Key
+    list: {op: ListMultipartUploads, items: Uploads}
+    columns:
+      Key: Key
+      Upload ID: UploadId
+      Initiated: Initiated
+      Storage Class: title(StorageClass)

@@ -1,0 +1,117 @@
+# Application / Network / Gateway load balancers.
+service: elbv2
+title: ELB
+tags:
+  op: DescribeTags
+  params: {ResourceArns: [$id]}
+  items: "TagDescriptions[0].Tags"
+
+resources:
+  LoadBalancer:
+    title: Load Balancers
+    id: LoadBalancerArn
+    label: LoadBalancerName
+    list: {op: DescribeLoadBalancers, items: LoadBalancers}
+    lookup: {pattern: '^arn:aws[a-z-]*:elasticloadbalancing:[^:]*:\d+:loadbalancer/', params: {LoadBalancerArns: [$id]}}
+    columns:
+      Name: LoadBalancerName
+      DNS Name: DNSName
+      Type: title(Type)
+      Scheme: Scheme
+      State: title(State.Code)
+      VPC: VpcId
+    relations:
+      Listeners:       {to: Listener, key: L, params: {LoadBalancerArn: $.LoadBalancerArn}}
+      Target Groups:   {to: TargetGroup, key: T, params: {LoadBalancerArn: $.LoadBalancerArn}}
+      VPC:             {to: ec2.Vpc, key: v, params: {VpcIds: [$.VpcId]}}
+      Subnets:         {to: ec2.Subnet, key: s, params: {SubnetIds: "$.AvailabilityZones[].SubnetId"}}
+      Security Groups: {to: ec2.SecurityGroup, key: G, params: {GroupIds: $.SecurityGroups}}
+      Distributions:   {to: cloudfront.Distribution, key: D, match: {"Origins.Items[].DomainName": $.DNSName}}
+    tags: true
+
+  Listener:
+    title: Listeners
+    root: false
+    id: ListenerArn
+    label: "join(':', [Protocol || '', to_string(Port)])"
+    list: {op: DescribeListeners, items: Listeners}
+    lookup: {pattern: '^arn:aws[a-z-]*:elasticloadbalancing:[^:]*:\d+:listener/', params: {ListenerArns: [$id]}}
+    columns:
+      Protocol: Protocol
+      Port: Port
+      SSL Policy: SslPolicy
+      Default Certificate: "Certificates[0].CertificateArn"
+      mTLS: title(MutualAuthentication.Mode)
+      Default Actions: "join(', ', DefaultActions[].Type)"
+    relations:
+      Rules:         {to: Rule, key: R, params: {ListenerArn: $.ListenerArn}}
+      Load Balancer: {to: LoadBalancer, key: b, params: {LoadBalancerArns: [$.LoadBalancerArn]}}
+      Target Groups:
+        to: TargetGroup
+        key: T
+        params:
+          TargetGroupArns: ["$.DefaultActions[].TargetGroupArn", "$.DefaultActions[].ForwardConfig.TargetGroups[].TargetGroupArn"]
+      # The default certificate; it can also be an IAM server certificate.
+      Certificate:
+        to: acm.CertificateDetail
+        key: c
+        params: {CertificateArn: "$.Certificates[0].CertificateArn"}
+        when: "contains(Certificates[0].CertificateArn || '', ':acm:')"
+    tags: true
+
+  Rule:
+    title: Listener Rules
+    root: false
+    id: RuleArn
+    label: "to_string(Priority)"
+    list: {op: DescribeRules, items: Rules}
+    lookup: {pattern: '^arn:aws[a-z-]*:elasticloadbalancing:[^:]*:\d+:listener-rule/', params: {RuleArns: [$id]}}
+    columns:
+      Priority: Priority
+      Conditions: "join(', ', Conditions[].Field)"
+      Actions: "join(', ', Actions[].Type)"
+      Default: IsDefault
+    relations:
+      Target Groups:
+        to: TargetGroup
+        key: T
+        params:
+          TargetGroupArns: ["$.Actions[].TargetGroupArn", "$.Actions[].ForwardConfig.TargetGroups[].TargetGroupArn"]
+    tags: true
+
+  TargetGroup:
+    title: Target Groups
+    id: TargetGroupArn
+    label: TargetGroupName
+    list: {op: DescribeTargetGroups, items: TargetGroups}
+    lookup: {pattern: '^arn:aws[a-z-]*:elasticloadbalancing:[^:]*:\d+:targetgroup/', params: {TargetGroupArns: [$id]}}
+    columns:
+      Name: TargetGroupName
+      Protocol: Protocol
+      Port: Port
+      Target Type: title(TargetType)
+      VPC: VpcId
+      Load Balancers: length(LoadBalancerArns)
+    relations:
+      Targets:        {to: TargetHealth, key: H, params: {TargetGroupArn: $.TargetGroupArn}}
+      Load Balancers: {to: LoadBalancer, key: b, params: {LoadBalancerArns: $.LoadBalancerArns}}
+      VPC:            {to: ec2.Vpc, key: v, params: {VpcIds: [$.VpcId]}}
+    tags: true
+
+  TargetHealth:
+    title: Targets
+    root: false
+    id: Target.Id
+    list: {op: DescribeTargetHealth, items: TargetHealthDescriptions}
+    columns:
+      Target: Target.Id
+      Port: Target.Port
+      AZ: Target.AvailabilityZone
+      State: title(TargetHealth.State)
+      Reason: TargetHealth.Reason
+    relations:
+      Instance:
+        to: ec2.Instance
+        key: i
+        params: {InstanceIds: [$.Target.Id]}
+        when: "starts_with(Target.Id, 'i-')"

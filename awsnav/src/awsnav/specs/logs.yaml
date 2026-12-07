@@ -1,0 +1,69 @@
+# CloudWatch Logs: groups, streams (newest first), and their events.
+service: logs
+title: CloudWatch Logs
+tags:
+  op: ListTagsForResource
+  params: {resourceArn: $.logGroupArn}
+  items: tags  # a {key: value} map
+
+resources:
+  LogGroup:
+    title: Log Groups
+    id: logGroupName
+    list: {op: DescribeLogGroups, items: logGroups}
+    enter: Streams
+    lookup:
+      pattern: '^arn:aws[a-z-]*:logs:[^:]+:\d+:log-group:(?P<name>[^:]+)(?::\*)?$'
+      params: {logGroupNamePrefix: $ctx.name}
+      match: {logGroupName: $ctx.name}
+    columns:
+      Name: logGroupName
+      Retention (days): retentionInDays
+      Stored: human_size(storedBytes)
+      Class: title(logGroupClass)
+      Created: epoch_ms(creationTime)
+    relations:
+      Streams: {to: LogStream, key: s, params: {logGroupName: $.logGroupName, orderBy: LastEventTime, descending: true}}
+      # Reverse reference with a computed join key: the function whose log group this is.
+      Function:
+        to: lambda.Function
+        key: f
+        match: {"LoggingConfig.LogGroup || join('', ['/aws/lambda/', FunctionName])": $.logGroupName}
+    tags: true
+
+  LogStream:
+    title: Log Streams
+    root: false
+    id: logStreamName
+    list:
+      op: DescribeLogStreams
+      items: logStreams
+      empty_on: [ResourceNotFoundException]  # e.g. a function that has never run
+    enter: Log
+    columns:
+      Name: logStreamName
+      Last Event: epoch_ms(lastEventTimestamp)
+      First Event: epoch_ms(firstEventTimestamp)
+      Created: epoch_ms(creationTime)
+    relations:
+      Events:
+        to: LogEvent
+        key: e
+        params: {logGroupName: $ctx.logGroupName, logStreamName: $.logStreamName, startFromHead: false, limit: 1000}
+    documents:
+      Log:
+        key: v
+        op: GetLogEvents
+        # the newest 1000 events, as text
+        params: {logGroupName: $ctx.logGroupName, logStreamName: $.logStreamName, startFromHead: false, limit: 1000}
+        path: lines(events[].message)
+
+  LogEvent:
+    title: Events
+    root: false
+    id: timestamp
+    label: epoch_ms(timestamp)
+    list: {op: GetLogEvents, items: events}
+    columns:
+      Time: epoch_ms(timestamp)
+      Message: message

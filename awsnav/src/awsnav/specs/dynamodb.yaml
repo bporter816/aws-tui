@@ -1,0 +1,183 @@
+# DynamoDB: tables, their indexes, items and backups. Links out to KMS (the
+# table's key) and Lambda (stream triggers); Lambda links back from a
+# stream event source mapping.
+#
+# ListTables returns only names, and DescribeTable takes one table at a time,
+# so this follows the KMS pattern: the Tables home list is bare and Enter
+# opens the Details panel. Links and `:` jumps go to TableDetail instead, which
+# lists one table through DescribeTable and so has the ARN, key schema, stream
+# and encryption settings. Both share relations and the panel through anchors.
+#
+# Items come from Scan, capped at the first 500 (`max_items`), and are shown
+# as plain JSON (`unmarshal` drops the {"S": ...} type wrappers).
+service: dynamodb
+title: DynamoDB
+tags:
+  op: ListTagsOfResource
+  params: {ResourceArn: $.TableArn}
+  items: Tags
+
+resources:
+  Table:
+    title: Tables
+    id: TableName
+    list: {op: ListTables, items: "TableNames[].{TableName: @}"}
+    enter: Details
+    columns:
+      Name: TableName
+    relations:
+      <<: &table_relations
+        Items:   {to: Item, key: i, params: {TableName: $.TableName}}
+        Indexes: {to: Index, key: x, params: {TableName: $.TableName}}
+        Backups: {to: Backup, key: b, params: {TableName: $.TableName}}
+      # The full record: ARN, stream, encryption, tags.
+      Table: {to: TableDetail, key: T, params: {TableName: $.TableName}}
+    panels: &table_panels
+      Details:
+        key: c
+        op: DescribeTable
+        params: {TableName: $.TableName}
+        rows:
+          ARN:            {path: Table.TableArn}
+          Status:         {path: Table.TableStatus}
+          Partition Key:  {path: "Table.KeySchema[?KeyType=='HASH'].AttributeName | [0]"}
+          Sort Key:       {path: "Table.KeySchema[?KeyType=='RANGE'].AttributeName | [0]", default: none}
+          Attributes:     {path: "Table.AttributeDefinitions[].join(': ', [AttributeName, AttributeType])"}
+          # No BillingModeSummary means the table was created provisioned.
+          Billing:        {path: Table.BillingModeSummary.BillingMode, default: PROVISIONED}
+          Read Capacity:  {path: Table.ProvisionedThroughput.ReadCapacityUnits}
+          Write Capacity: {path: Table.ProvisionedThroughput.WriteCapacityUnits}
+          Items:          {path: Table.ItemCount}
+          Size:           {path: human_size(Table.TableSizeBytes)}
+          Class:          {path: Table.TableClassSummary.TableClass, default: STANDARD}
+          Global Indexes: {path: "Table.GlobalSecondaryIndexes[].IndexName", default: none}
+          Local Indexes:  {path: "Table.LocalSecondaryIndexes[].IndexName", default: none}
+          Encryption:     {path: Table.SSEDescription.SSEType, default: AWS owned key}
+          KMS Key:        {path: Table.SSEDescription.KMSMasterKeyArn}
+          Stream:         {path: Table.StreamSpecification.StreamViewType, default: disabled}
+          Stream ARN:     {path: Table.LatestStreamArn}
+          Deletion Protection: {path: Table.DeletionProtectionEnabled}
+          Replicas:       {path: "Table.Replicas[].RegionName"}
+          Created:        {path: Table.CreationDateTime}
+          TTL:            {op: DescribeTimeToLive, path: TimeToLiveDescription.TimeToLiveStatus}
+          TTL Attribute:  {op: DescribeTimeToLive, path: TimeToLiveDescription.AttributeName}
+          Point-in-Time Recovery:
+            op: DescribeContinuousBackups
+            path: ContinuousBackupsDescription.PointInTimeRecoveryDescription.PointInTimeRecoveryStatus
+          Earliest Restore:
+            op: DescribeContinuousBackups
+            path: ContinuousBackupsDescription.PointInTimeRecoveryDescription.EarliestRestorableDateTime
+
+  # One table with its full description: the target of links and of `:` jumps
+  # to table and stream ARNs.
+  TableDetail:
+    title: Table
+    root: false
+    id: TableArn
+    label: TableName
+    list: {op: DescribeTable, items: "[Table]"}
+    enter: Details
+    lookup:
+      # A table ARN, or one of its streams (the source ARN of a Lambda trigger).
+      pattern: '^arn:aws[a-z-]*:dynamodb:[^:]+:\d+:table/(?P<name>[^/]+)(?:/stream/[^/]+)?$'
+      params: {TableName: $ctx.name}
+    columns:
+      Name: TableName
+      Status: TableStatus
+      Partition Key: "KeySchema[?KeyType=='HASH'].AttributeName | [0]"
+      Sort Key: "KeySchema[?KeyType=='RANGE'].AttributeName | [0]"
+      Billing: "BillingModeSummary.BillingMode || 'PROVISIONED'"
+      Items: ItemCount
+      Size: human_size(TableSizeBytes)
+      Stream: StreamSpecification.StreamViewType
+      Created: CreationDateTime
+    relations:
+      <<: *table_relations
+      KMS Key:  {to: kms.KeyDetail, key: K, params: {KeyId: $.SSEDescription.KMSMasterKeyArn}}
+      Triggers: {to: lambda.EventSourceMapping, key: e, params: {EventSourceArn: $.LatestStreamArn}}
+    panels: *table_panels
+    tags: true
+
+  # Global and local secondary indexes, from the table description.
+  Index:
+    title: Indexes
+    root: false
+    id: IndexArn
+    label: IndexName
+    list:
+      op: DescribeTable
+      items: >-
+        [Table.GlobalSecondaryIndexes[].merge(@, {Scope: 'Global'}),
+         Table.LocalSecondaryIndexes[].merge(@, {Scope: 'Local'})][]
+    enter: Items
+    columns:
+      Name: IndexName
+      Scope: Scope
+      Partition Key: "KeySchema[?KeyType=='HASH'].AttributeName | [0]"
+      Sort Key: "KeySchema[?KeyType=='RANGE'].AttributeName | [0]"
+      Projection: Projection.ProjectionType
+      Projected Attributes: Projection.NonKeyAttributes
+      # local indexes share the table's capacity and are always active
+      Status: IndexStatus
+      Items: ItemCount
+      Size: human_size(IndexSizeBytes)
+    relations:
+      Items: {to: Item, key: i, params: {TableName: $ctx.TableName, IndexName: $.IndexName}}
+      Table: {to: TableDetail, key: T, params: {TableName: $ctx.TableName}}
+
+  Item:
+    title: Items
+    root: false
+    id: unmarshal(@)
+    label: unmarshal(@)
+    list:
+      op: Scan
+      items: Items
+      params: {Limit: 500}
+      max_items: 500
+    enter: Item
+    columns:
+      Item: unmarshal(@)
+    documents:
+      Item: {key: v, path: unmarshal(@), format: json}
+
+  Backup:
+    title: Backups
+    id: BackupArn
+    label: BackupName
+    list:
+      op: ListBackups
+      items: BackupSummaries
+      params: {BackupType: ALL}  # USER only by default
+    lookup:
+      pattern: '^arn:aws[a-z-]*:dynamodb:[^:]+:\d+:table/(?P<name>[^/]+)/backup/'
+      params: {TableName: $ctx.name}
+      match: {BackupArn: $id}
+    columns:
+      Name: BackupName
+      Table: TableName
+      Type: BackupType
+      Status: BackupStatus
+      Size: human_size(BackupSizeBytes)
+      Created: BackupCreationDateTime
+      Expires: BackupExpiryDateTime
+    relations:
+      Table: {to: TableDetail, key: T, params: {TableName: $.TableName}}
+    panels:
+      Details:
+        key: c
+        op: DescribeBackup
+        params: {BackupArn: $.BackupArn}
+        rows:
+          ARN:            {path: BackupDescription.BackupDetails.BackupArn}
+          Status:         {path: BackupDescription.BackupDetails.BackupStatus}
+          Type:           {path: BackupDescription.BackupDetails.BackupType}
+          Size:           {path: human_size(BackupDescription.BackupDetails.BackupSizeBytes)}
+          Created:        {path: BackupDescription.BackupDetails.BackupCreationDateTime}
+          Table:          {path: BackupDescription.SourceTableDetails.TableName}
+          Table Items:    {path: BackupDescription.SourceTableDetails.ItemCount}
+          Partition Key:  {path: "BackupDescription.SourceTableDetails.KeySchema[?KeyType=='HASH'].AttributeName | [0]"}
+          Sort Key:       {path: "BackupDescription.SourceTableDetails.KeySchema[?KeyType=='RANGE'].AttributeName | [0]", default: none}
+          Global Indexes: {path: "BackupDescription.SourceTableFeatureDetails.GlobalSecondaryIndexes[].IndexName", default: none}
+          Local Indexes:  {path: "BackupDescription.SourceTableFeatureDetails.LocalSecondaryIndexes[].IndexName", default: none}
+          Encryption:     {path: BackupDescription.SourceTableFeatureDetails.SSEDescription.SSEType, default: AWS owned key}

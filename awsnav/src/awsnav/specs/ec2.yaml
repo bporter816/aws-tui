@@ -1,0 +1,140 @@
+# EC2 networking + compute. Tags are inline on every EC2 item.
+service: ec2
+title: EC2
+tags: {inline: Tags}
+
+resources:
+  Vpc:
+    title: VPCs
+    id: VpcId
+    label: "tag(Tags, 'Name') || VpcId"
+    list: {op: DescribeVpcs, items: Vpcs}
+    lookup: {pattern: '^vpc-[0-9a-f]+$', params: {VpcIds: [$id]}}
+    columns:
+      ID: VpcId
+      Name: "tag(Tags, 'Name')"
+      CIDR: CidrBlock
+      State: title(State)
+      Default: IsDefault
+    relations:
+      Subnets:         {to: Subnet, key: s, params: {Filters: [{Name: vpc-id, Values: [$.VpcId]}]}}
+      Security Groups: {to: SecurityGroup, key: G, params: {Filters: [{Name: vpc-id, Values: [$.VpcId]}]}}
+      Instances:       {to: Instance, key: i, params: {Filters: [{Name: vpc-id, Values: [$.VpcId]}]}}
+      # DescribeLoadBalancers can't filter by VPC, so join client-side.
+      Load Balancers:  {to: elbv2.LoadBalancer, key: b, match: {VpcId: $.VpcId}}
+      Target Groups:   {to: elbv2.TargetGroup, match: {VpcId: $.VpcId}}
+      Lambda Functions: {to: lambda.Function, key: f, match: {VpcConfig.VpcId: $.VpcId}}
+      Cache Subnet Groups: {to: elasticache.SubnetGroup, match: {VpcId: $.VpcId}}
+    tags: true
+
+  Subnet:
+    title: Subnets
+    id: SubnetId
+    label: "tag(Tags, 'Name') || SubnetId"
+    list: {op: DescribeSubnets, items: Subnets}
+    lookup: {pattern: '^subnet-[0-9a-f]+$', params: {SubnetIds: [$id]}}
+    columns:
+      ID: SubnetId
+      Name: "tag(Tags, 'Name')"
+      VPC: VpcId
+      AZ: AvailabilityZone
+      CIDR: CidrBlock
+      Free IPs: AvailableIpAddressCount
+    relations:
+      VPC:            {to: Vpc, key: v, params: {VpcIds: [$.VpcId]}}
+      Instances:      {to: Instance, key: i, params: {Filters: [{Name: subnet-id, Values: [$.SubnetId]}]}}
+      Load Balancers: {to: elbv2.LoadBalancer, key: b, match: {"AvailabilityZones[].SubnetId": $.SubnetId}}
+      Lambda Functions: {to: lambda.Function, key: f, match: {VpcConfig.SubnetIds: $.SubnetId}}
+      Cache Subnet Groups: {to: elasticache.SubnetGroup, match: {"Subnets[].SubnetIdentifier": $.SubnetId}}
+      Serverless Caches: {to: elasticache.ServerlessCache, match: {SubnetIds: $.SubnetId}}
+    tags: true
+
+  SecurityGroup:
+    title: Security Groups
+    id: GroupId
+    label: GroupName
+    list: {op: DescribeSecurityGroups, items: SecurityGroups}
+    lookup: {pattern: '^sg-[0-9a-f]+$', params: {GroupIds: [$id]}}
+    columns:
+      ID: GroupId
+      Name: GroupName
+      VPC: VpcId
+      Inbound: length(IpPermissions)
+      Outbound: length(IpPermissionsEgress)
+      Description: Description
+    relations:
+      Rules:          {to: SecurityGroupRule, key: R, params: {Filters: [{Name: group-id, Values: [$.GroupId]}]}}
+      VPC:            {to: Vpc, key: v, params: {VpcIds: [$.VpcId]}}
+      # Reverse references: "who uses this group?"
+      Instances:      {to: Instance, key: i, params: {Filters: [{Name: instance.group-id, Values: [$.GroupId]}]}}
+      Load Balancers: {to: elbv2.LoadBalancer, key: b, match: {SecurityGroups: $.GroupId}}
+      Lambda Functions: {to: lambda.Function, key: f, match: {VpcConfig.SecurityGroupIds: $.GroupId}}
+      Cache Clusters: {to: elasticache.CacheCluster, key: e, match: {"SecurityGroups[].SecurityGroupId": $.GroupId}}
+      Serverless Caches: {to: elasticache.ServerlessCache, match: {SecurityGroupIds: $.GroupId}}
+    tags: true
+
+  SecurityGroupRule:
+    title: Security Group Rules
+    root: false
+    id: SecurityGroupRuleId
+    list: {op: DescribeSecurityGroupRules, items: SecurityGroupRules}
+    lookup: {pattern: '^sgr-[0-9a-f]+$', params: {SecurityGroupRuleIds: [$id]}}
+    columns:
+      ID: SecurityGroupRuleId
+      Egress: IsEgress
+      Protocol: IpProtocol
+      From: FromPort
+      To: ToPort
+      Peer: "CidrIpv4 || CidrIpv6 || ReferencedGroupInfo.GroupId || PrefixListId"
+      Description: Description
+    relations:
+      Group:            {to: SecurityGroup, key: G, params: {GroupIds: [$.GroupId]}}
+      Referenced Group: {to: SecurityGroup, key: p, params: {GroupIds: [$.ReferencedGroupInfo.GroupId]}}
+    tags: true
+
+  Instance:
+    title: Instances
+    id: InstanceId
+    label: "tag(Tags, 'Name') || InstanceId"
+    list: {op: DescribeInstances, items: "Reservations[].Instances[]"}
+    lookup: {pattern: '^i-[0-9a-f]+$', params: {InstanceIds: [$id]}}
+    columns:
+      ID: InstanceId
+      Name: "tag(Tags, 'Name')"
+      State: title(State.Name)
+      Type: InstanceType
+      AZ: Placement.AvailabilityZone
+      Private IP: PrivateIpAddress
+      Public IP: PublicIpAddress
+    relations:
+      VPC:             {to: Vpc, key: v, params: {VpcIds: [$.VpcId]}}
+      Subnet:          {to: Subnet, key: s, params: {SubnetIds: [$.SubnetId]}}
+      Security Groups: {to: SecurityGroup, key: G, params: {GroupIds: "$.SecurityGroups[].GroupId"}}
+      Volumes:         {to: Volume, key: V, params: {Filters: [{Name: attachment.instance-id, Values: [$.InstanceId]}]}}
+      Instance Profile: {to: iam.InstanceProfile, key: I, match: {Arn: $.IamInstanceProfile.Arn}}
+    documents:
+      User Data:
+        key: u
+        op: DescribeInstanceAttribute
+        params: {InstanceId: $.InstanceId, Attribute: userData}
+        path: UserData.Value
+        decode: base64
+    tags: true
+
+  Volume:
+    title: Volumes
+    id: VolumeId
+    label: "tag(Tags, 'Name') || VolumeId"
+    list: {op: DescribeVolumes, items: Volumes}
+    lookup: {pattern: '^vol-[0-9a-f]+$', params: {VolumeIds: [$id]}}
+    columns:
+      ID: VolumeId
+      Name: "tag(Tags, 'Name')"
+      Size (GiB): Size
+      Type: VolumeType
+      State: title(State)
+      AZ: AvailabilityZone
+      Encrypted: Encrypted
+    relations:
+      Instances: {to: Instance, key: i, params: {InstanceIds: "$.Attachments[].InstanceId"}}
+    tags: true

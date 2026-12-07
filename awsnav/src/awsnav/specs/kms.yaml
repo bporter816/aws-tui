@@ -1,0 +1,138 @@
+# KMS: keys, aliases, grants. Links in from Secrets Manager and Lambda.
+#
+# ListKeys returns only KeyId and KeyArn, and there are no per-row enrichment
+# calls, so the Keys home list is bare: Enter opens the DescribeKey panel.
+# Links from other resources go to KeyDetail instead, which lists one key
+# through DescribeKey and so shows its full metadata. DescribeKey takes a key
+# ID, key ARN, alias name or alias ARN, so any reference form resolves.
+# Both types share relations, documents and tags through YAML anchors.
+service: kms
+title: KMS
+tags:
+  op: ListResourceTags
+  params: {KeyId: $.KeyId}
+  items: "Tags[].{Key: TagKey, Value: TagValue}"
+  # Keys pending deletion can't be read.
+  empty_on: [KMSInvalidStateException]
+
+resources:
+  Key:
+    title: Keys
+    id: KeyArn
+    label: KeyId
+    list: {op: ListKeys, items: Keys}
+    enter: Details
+    columns:
+      ID: KeyId
+      ARN: KeyArn
+    relations: &key_relations
+      Aliases:          {to: Alias, key: a, params: {KeyId: $.KeyId}}
+      Grants:           {to: Grant, key: G, params: {KeyId: $.KeyId}}
+      # A secret's KmsKeyId is whatever form it was created with; this catches
+      # key IDs and key ARNs, not alias references.
+      Secrets:          {to: secretsmanager.Secret, key: s, match: {KmsKeyId: [$.KeyId, $.KeyArn]}}
+      Lambda Functions: {to: lambda.Function, key: f, match: {KMSKeyArn: $.KeyArn}}
+      # Like Secrets: matches key IDs and ARNs, not alias references.
+      ElastiCache Groups: {to: elasticache.ReplicationGroup, key: e, match: {KmsKeyId: [$.KeyId, $.KeyArn]}}
+      Serverless Caches:  {to: elasticache.ServerlessCache, match: {KmsKeyId: [$.KeyId, $.KeyArn]}}
+    documents: &key_documents
+      Key Policy:
+        key: p
+        op: GetKeyPolicy
+        params: {KeyId: $.KeyId, PolicyName: default}  # the only name keys have
+        path: Policy
+        format: json
+    panels: &key_panels
+      Details:
+        key: c
+        params: {KeyId: $.KeyId}
+        rows:
+          ARN:            {op: DescribeKey, path: KeyMetadata.Arn}
+          Description:    {op: DescribeKey, path: KeyMetadata.Description}
+          State:          {op: DescribeKey, path: KeyMetadata.KeyState}
+          Enabled:        {op: DescribeKey, path: KeyMetadata.Enabled}
+          Manager:        {op: DescribeKey, path: KeyMetadata.KeyManager}
+          Spec:           {op: DescribeKey, path: KeyMetadata.KeySpec}
+          Usage:          {op: DescribeKey, path: KeyMetadata.KeyUsage}
+          Origin:         {op: DescribeKey, path: KeyMetadata.Origin}
+          Multi-Region:   {op: DescribeKey, path: KeyMetadata.MultiRegion}
+          Created:        {op: DescribeKey, path: KeyMetadata.CreationDate}
+          Deletion Date:  {op: DescribeKey, path: KeyMetadata.DeletionDate, default: none}
+          Encryption Algorithms: {op: DescribeKey, path: KeyMetadata.EncryptionAlgorithms}
+          Signing Algorithms:    {op: DescribeKey, path: KeyMetadata.SigningAlgorithms}
+          Rotation:
+            op: GetKeyRotationStatus
+            path: KeyRotationEnabled
+            # asymmetric, HMAC and imported keys can't rotate automatically
+            empty_on: [UnsupportedOperationException]
+            default: not supported
+          Rotation Period (days):
+            op: GetKeyRotationStatus
+            path: RotationPeriodInDays
+            empty_on: [UnsupportedOperationException]
+          Next Rotation:
+            op: GetKeyRotationStatus
+            path: NextRotationDate
+            empty_on: [UnsupportedOperationException]
+    tags: true
+
+  # One key with its full metadata: the target of links from aliases, grants,
+  # secrets and functions, and of `:` jumps to key ARNs.
+  KeyDetail:
+    title: Key
+    root: false
+    id: KeyArn
+    label: "Description || KeyId"
+    # merged so KeyArn means the same on both key types
+    list: {op: DescribeKey, items: "[merge(KeyMetadata, {KeyArn: KeyMetadata.Arn})]"}
+    enter: Details
+    lookup:
+      pattern: '^arn:aws[a-z-]*:kms:[^:]+:\d+:key/'
+      params: {KeyId: $id}
+    columns:
+      ID: KeyId
+      Description: Description
+      State: KeyState
+      Manager: KeyManager
+      Spec: KeySpec
+      Usage: KeyUsage
+      Created: CreationDate
+    relations: *key_relations
+    documents: *key_documents
+    panels: *key_panels
+    tags: true
+
+  Alias:
+    title: Aliases
+    id: AliasArn
+    label: AliasName
+    list: {op: ListAliases, items: Aliases}
+    enter: Key
+    lookup:
+      pattern: '^arn:aws[a-z-]*:kms:[^:]+:\d+:alias/'
+      params: {}
+      match: {AliasArn: $id}
+    columns:
+      Name: AliasName
+      Target Key: TargetKeyId
+      Created: CreationDate
+      Updated: LastUpdatedDate
+    relations:
+      # AWS-managed aliases (alias/aws/...) have no key until a service first uses them.
+      Key: {to: KeyDetail, key: K, params: {KeyId: $.TargetKeyId}}
+
+  Grant:
+    title: Grants
+    root: false
+    id: GrantId
+    label: "Name || GrantId"
+    list: {op: ListGrants, items: Grants}
+    columns:
+      Name: Name
+      Grantee: GranteePrincipal
+      Retiring: RetiringPrincipal
+      Operations: Operations
+      Created: CreationDate
+      ID: GrantId
+    relations:
+      Key: {to: KeyDetail, key: K, params: {KeyId: $.KeyId}}

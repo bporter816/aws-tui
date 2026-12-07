@@ -1,0 +1,131 @@
+# ACM: certificates. Links in from ELB listeners and CloudFront distributions,
+# out to the load balancers and distributions that use a certificate.
+#
+# ListCertificates returns RSA_2048 certificates only unless asked for every
+# key type, hence the Includes filter on the home list.
+#
+# Which resources use a certificate (InUseBy) is only in DescribeCertificate,
+# so, as with KMS keys, there are two types: Certificate (the home list, from
+# summaries) and CertificateDetail (one certificate through DescribeCertificate,
+# the target of links and `:` jumps), which adds the Load Balancers relation.
+# Both share documents, panels and tags through YAML anchors.
+service: acm
+title: ACM
+tags:
+  op: ListTagsForCertificate
+  params: {CertificateArn: $id}
+  items: Tags
+
+resources:
+  Certificate:
+    title: Certificates
+    id: CertificateArn
+    label: DomainName
+    list:
+      op: ListCertificates
+      params:
+        Includes:
+          keyTypes: [RSA_1024, RSA_2048, RSA_3072, RSA_4096, EC_prime256v1, EC_secp384r1, EC_secp521r1]
+      items: CertificateSummaryList
+    enter: Details
+    columns:
+      Domain: DomainName
+      Status: title(Status)
+      Type: title(Type)
+      Key: KeyAlgorithm
+      In Use: InUse
+      Renewal: title(RenewalEligibility)
+      Not After: NotAfter
+    documents: &cert_documents
+      Certificate:
+        key: p
+        op: GetCertificate
+        params: {CertificateArn: $id}
+        path: Certificate
+        # not issued yet (pending validation, failed, ...)
+        empty_on: [RequestInProgressException]
+      Chain:
+        key: C
+        op: GetCertificate
+        params: {CertificateArn: $id}
+        path: CertificateChain
+        empty_on: [RequestInProgressException]
+      Validation:
+        key: V
+        when: "Type == 'AMAZON_ISSUED'"
+        op: DescribeCertificate
+        params: {CertificateArn: $id}
+        path: "Certificate.DomainValidationOptions[].{Domain: DomainName, Method: ValidationMethod, Status: ValidationStatus, Record: ResourceRecord, Emails: ValidationEmails}"
+        format: json
+    panels: &cert_panels
+      Details:
+        key: c
+        op: DescribeCertificate
+        params: {CertificateArn: $id}
+        rows:
+          ARN:                 {path: Certificate.CertificateArn}
+          Domain:              {path: Certificate.DomainName}
+          Alternative Names:   {path: Certificate.SubjectAlternativeNames}
+          Status:              {path: Certificate.Status}
+          Failure Reason:      {path: Certificate.FailureReason}
+          Type:                {path: Certificate.Type}
+          Subject:             {path: Certificate.Subject}
+          Issuer:              {path: Certificate.Issuer}
+          Serial:              {path: Certificate.Serial}
+          Key Algorithm:       {path: Certificate.KeyAlgorithm}
+          Signature Algorithm: {path: Certificate.SignatureAlgorithm}
+          Not Before:          {path: Certificate.NotBefore}
+          Not After:           {path: Certificate.NotAfter}
+          Created:             {path: Certificate.CreatedAt}
+          Issued:              {path: Certificate.IssuedAt}
+          Imported:            {path: Certificate.ImportedAt}
+          Revoked:             {path: Certificate.RevokedAt}
+          Revocation Reason:   {path: Certificate.RevocationReason}
+          Renewal Eligibility: {path: Certificate.RenewalEligibility}
+          Renewal Status:      {path: Certificate.RenewalSummary.RenewalStatus}
+          Private CA:          {path: Certificate.CertificateAuthorityArn}
+          Transparency Log:    {path: Certificate.Options.CertificateTransparencyLoggingPreference}
+          Exportable:          {path: Certificate.Options.Export}
+          Managed By:          {path: Certificate.ManagedBy}
+          In Use By:           {path: Certificate.InUseBy, default: nothing}
+    tags: true
+
+  # One certificate with its full metadata: the target of links from
+  # listeners and of `:` jumps to certificate ARNs.
+  CertificateDetail:
+    title: Certificate
+    root: false
+    id: CertificateArn
+    label: DomainName
+    list: {op: DescribeCertificate, items: "[Certificate]"}
+    enter: Details
+    lookup:
+      pattern: '^arn:aws[a-z-]*:acm:[^:]+:\d+:certificate/'
+      params: {CertificateArn: $id}
+    columns:
+      Domain: DomainName
+      Status: title(Status)
+      Type: title(Type)
+      Key: KeyAlgorithm
+      In Use By: "length(InUseBy || `[]`)"
+      Not After: NotAfter
+      Issuer: Issuer
+    relations:
+      # InUseBy also lists CloudFront distributions, API Gateway domains, ...
+      Load Balancers:
+        to: elbv2.LoadBalancer
+        key: b
+        params: {LoadBalancerArns: "$.InUseBy[?contains(@, ':loadbalancer/')]"}
+      # AWS reports load balancers; moto (the demo) reports listeners.
+      Listeners:
+        to: elbv2.Listener
+        key: L
+        params: {ListenerArns: "$.InUseBy[?contains(@, ':listener/')]"}
+      # CloudFront only takes certificates from us-east-1.
+      Distributions:
+        to: cloudfront.Distribution
+        key: D
+        match: {ViewerCertificate.ACMCertificateArn: $.CertificateArn}
+    documents: *cert_documents
+    panels: *cert_panels
+    tags: true

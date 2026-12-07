@@ -1,0 +1,346 @@
+# IAM: roles, users, groups, managed policies, instance profiles. IAM is global;
+# boto3 sends IAM calls to the partition's global endpoint whatever the region.
+#
+# Every IAM principal has the same two policy lists (attached managed policies,
+# inline policy names), but each comes from a per-principal operation, and a
+# type has one list op. So the child types come in role/user/group triples that
+# share their shape through YAML anchors. The same trick gives "a user's groups"
+# (ListGroupsForUser) and "a group's users" (GetGroup) the full Group/User views.
+#
+# Policy documents arrive URL-encoded on the wire; botocore decodes them to
+# objects, so `format: json` just pretty-prints them.
+service: iam
+title: IAM
+
+resources:
+  Role:
+    title: Roles
+    id: Arn
+    label: RoleName
+    list: {op: ListRoles, items: Roles}
+    lookup:
+      pattern: '^arn:aws[a-z-]*:iam::\d+:role/'
+      params: {}
+      match: {Arn: $id}
+    columns:
+      Name: RoleName
+      Path: Path
+      Max Session (s): MaxSessionDuration
+      Created: CreateDate
+      Description: Description
+    relations:
+      Attached Policies: {to: RoleAttachedPolicy, key: P, params: {RoleName: $.RoleName}}
+      Inline Policies:   {to: RolePolicy, key: N, params: {RoleName: $.RoleName}}
+      Instance Profiles: {to: InstanceProfile, key: I, match: {"Roles[].Arn": $.Arn}}
+      Lambda Functions:  {to: lambda.Function, key: f, match: {Role: $.Arn}}
+    documents:
+      Trust Policy:
+        key: a
+        path: AssumeRolePolicyDocument
+        format: json
+    panels:
+      # ListRoles leaves out last-used and the permissions boundary.
+      Details:
+        key: c
+        op: GetRole
+        params: {RoleName: $.RoleName}
+        rows:
+          ARN:                  {path: Role.Arn}
+          Role ID:              {path: Role.RoleId}
+          Created:              {path: Role.CreateDate}
+          Last Used:            {path: Role.RoleLastUsed.LastUsedDate, default: never}
+          Last Used Region:     {path: Role.RoleLastUsed.Region}
+          Permissions Boundary: {path: Role.PermissionsBoundary.PermissionsBoundaryArn, default: none}
+          Max Session (s):      {path: Role.MaxSessionDuration}
+    tags:
+      op: ListRoleTags
+      params: {RoleName: $.RoleName}
+      items: Tags
+
+  User:
+    title: Users
+    id: Arn
+    label: UserName
+    list: {op: ListUsers, items: Users}
+    lookup:
+      pattern: '^arn:aws[a-z-]*:iam::\d+:user/'
+      params: {}
+      match: {Arn: $id}
+    columns: &user_columns
+      Name: UserName
+      Path: Path
+      Created: CreateDate
+      Password Last Used: PasswordLastUsed
+    relations: &user_relations
+      Groups:            {to: UserGroup, key: G, params: {UserName: $.UserName}}
+      Access Keys:       {to: AccessKey, key: K, params: {UserName: $.UserName}}
+      MFA Devices:       {to: MFADevice, key: m, params: {UserName: $.UserName}}
+      Attached Policies: {to: UserAttachedPolicy, key: P, params: {UserName: $.UserName}}
+      Inline Policies:   {to: UserPolicy, key: N, params: {UserName: $.UserName}}
+    panels: &user_panels
+      Details:
+        key: c
+        params: {UserName: $.UserName}
+        rows:
+          ARN:                  {op: GetUser, path: User.Arn}
+          User ID:              {op: GetUser, path: User.UserId}
+          Created:              {op: GetUser, path: User.CreateDate}
+          Password Last Used:   {op: GetUser, path: User.PasswordLastUsed, default: never}
+          Permissions Boundary: {op: GetUser, path: User.PermissionsBoundary.PermissionsBoundaryArn, default: none}
+          Console Password:
+            op: GetLoginProfile
+            path: LoginProfile.CreateDate
+            default: none
+            empty_on: [NoSuchEntity]
+          Password Reset Required:
+            op: GetLoginProfile
+            path: LoginProfile.PasswordResetRequired
+            empty_on: [NoSuchEntity]
+    tags: &user_tags
+      op: ListUserTags
+      params: {UserName: $.UserName}
+      items: Tags
+
+  # A group's members: the same view as Users, listed through GetGroup.
+  GroupUser:
+    title: Users
+    root: false
+    id: Arn
+    label: UserName
+    list: {op: GetGroup, items: Users}
+    columns: *user_columns
+    relations: *user_relations
+    panels: *user_panels
+    tags: *user_tags
+
+  Group:
+    title: Groups
+    id: Arn
+    label: GroupName
+    list: {op: ListGroups, items: Groups}
+    lookup:
+      pattern: '^arn:aws[a-z-]*:iam::\d+:group/'
+      params: {}
+      match: {Arn: $id}
+    columns: &group_columns
+      Name: GroupName
+      Path: Path
+      Created: CreateDate
+    relations: &group_relations
+      Users:             {to: GroupUser, key: u, params: {GroupName: $.GroupName}}
+      Attached Policies: {to: GroupAttachedPolicy, key: P, params: {GroupName: $.GroupName}}
+      Inline Policies:   {to: GroupPolicy, key: N, params: {GroupName: $.GroupName}}
+    # IAM groups can't be tagged.
+
+  # A user's groups: the same view as Groups, listed through ListGroupsForUser.
+  UserGroup:
+    title: Groups
+    root: false
+    id: Arn
+    label: GroupName
+    list: {op: ListGroupsForUser, items: Groups}
+    columns: *group_columns
+    relations: *group_relations
+
+  AccessKey:
+    title: Access Keys
+    root: false
+    id: AccessKeyId
+    list: {op: ListAccessKeys, items: AccessKeyMetadata}
+    enter: Last Used
+    columns:
+      ID: AccessKeyId
+      Status: Status
+      Created: CreateDate
+    relations:
+      User: {to: User, key: u, match: {UserName: $.UserName}}
+    panels:
+      Last Used:
+        key: L
+        op: GetAccessKeyLastUsed
+        params: {AccessKeyId: $.AccessKeyId}
+        rows:
+          Date:    {path: AccessKeyLastUsed.LastUsedDate, default: never}
+          Region:  {path: AccessKeyLastUsed.Region}
+          Service: {path: AccessKeyLastUsed.ServiceName}
+
+  MFADevice:
+    title: MFA Devices
+    root: false
+    id: SerialNumber
+    list: {op: ListMFADevices, items: MFADevices}
+    columns:
+      Serial: SerialNumber
+      Enabled: EnableDate
+    relations:
+      User: {to: User, key: u, match: {UserName: $.UserName}}
+
+  # -- managed policies ------------------------------------------------------
+
+  Policy:
+    title: Managed Policies
+    id: Arn
+    label: PolicyName
+    # The home list shows this account's policies; links from principals use
+    # Scope: All so AWS-managed policies resolve too.
+    list: {op: ListPolicies, params: {Scope: Local}, items: Policies}
+    enter: Document
+    lookup:
+      # PathPrefix narrows the scan; AWS-managed policies number over a thousand.
+      pattern: '^arn:aws[a-z-]*:iam::(?:\d+|aws):policy(?P<path>/(?:[^/]+/)*)[^/]+$'
+      params: {Scope: All, PathPrefix: $ctx.path}
+      match: {Arn: $id}
+    columns:
+      Name: PolicyName
+      Path: Path
+      Version: DefaultVersionId
+      Attachments: AttachmentCount
+      Boundary Uses: PermissionsBoundaryUsageCount
+      Updated: UpdateDate
+    relations:
+      Attached To: {to: PolicyEntity, key: e, params: {PolicyArn: $.Arn}}
+      Versions:    {to: PolicyVersion, key: V, params: {PolicyArn: $.Arn}}
+    documents:
+      Document:
+        key: v
+        op: GetPolicyVersion
+        params: {PolicyArn: $.Arn, VersionId: $.DefaultVersionId}
+        path: PolicyVersion.Document
+        format: json
+    tags:
+      op: ListPolicyTags
+      params: {PolicyArn: $.Arn}
+      items: Tags
+
+  PolicyVersion:
+    title: Versions
+    root: false
+    id: VersionId
+    list: {op: ListPolicyVersions, items: Versions}
+    enter: Document
+    columns:
+      Version: VersionId
+      Default: IsDefaultVersion
+      Created: CreateDate
+    documents:
+      Document:
+        key: v
+        op: GetPolicyVersion
+        params: {PolicyArn: $ctx.PolicyArn, VersionId: $.VersionId}
+        path: PolicyVersion.Document
+        format: json
+
+  # Who a policy is attached to, as one mixed table.
+  PolicyEntity:
+    title: Attached To
+    root: false
+    id: Id
+    label: Name
+    list:
+      op: ListEntitiesForPolicy
+      items: >-
+        [PolicyRoles[].{Type: 'Role', Name: RoleName, Id: RoleId},
+         PolicyUsers[].{Type: 'User', Name: UserName, Id: UserId},
+         PolicyGroups[].{Type: 'Group', Name: GroupName, Id: GroupId}][]
+    columns:
+      Type: Type
+      Name: Name
+      ID: Id
+    relations:
+      Role:  {to: Role, key: R, when: "Type == 'Role'", match: {RoleName: $.Name}}
+      User:  {to: User, key: u, when: "Type == 'User'", match: {UserName: $.Name}}
+      Group: {to: Group, key: G, when: "Type == 'Group'", match: {GroupName: $.Name}}
+
+  # Attached managed policies (name + ARN only); Enter opens the policy itself.
+  RoleAttachedPolicy: &attached
+    title: Attached Policies
+    root: false
+    id: PolicyArn
+    label: PolicyName
+    list: {op: ListAttachedRolePolicies, items: AttachedPolicies}
+    enter: Policy
+    columns:
+      Name: PolicyName
+      ARN: PolicyArn
+    relations:
+      Policy: {to: Policy, key: p, params: {Scope: All, OnlyAttached: true}, match: {Arn: $.PolicyArn}}
+
+  UserAttachedPolicy:
+    <<: *attached
+    list: {op: ListAttachedUserPolicies, items: AttachedPolicies}
+
+  GroupAttachedPolicy:
+    <<: *attached
+    list: {op: ListAttachedGroupPolicies, items: AttachedPolicies}
+
+  # Inline policies: the list call returns bare names.
+  RolePolicy:
+    title: Inline Policies
+    root: false
+    id: PolicyName
+    list: {op: ListRolePolicies, items: "PolicyNames[].{PolicyName: @}"}
+    enter: Document
+    columns: {Name: PolicyName}
+    documents:
+      Document:
+        key: v
+        op: GetRolePolicy
+        params: {RoleName: $ctx.RoleName, PolicyName: $.PolicyName}
+        path: PolicyDocument
+        format: json
+
+  UserPolicy:
+    title: Inline Policies
+    root: false
+    id: PolicyName
+    list: {op: ListUserPolicies, items: "PolicyNames[].{PolicyName: @}"}
+    enter: Document
+    columns: {Name: PolicyName}
+    documents:
+      Document:
+        key: v
+        op: GetUserPolicy
+        params: {UserName: $ctx.UserName, PolicyName: $.PolicyName}
+        path: PolicyDocument
+        format: json
+
+  GroupPolicy:
+    title: Inline Policies
+    root: false
+    id: PolicyName
+    list: {op: ListGroupPolicies, items: "PolicyNames[].{PolicyName: @}"}
+    enter: Document
+    columns: {Name: PolicyName}
+    documents:
+      Document:
+        key: v
+        op: GetGroupPolicy
+        params: {GroupName: $ctx.GroupName, PolicyName: $.PolicyName}
+        path: PolicyDocument
+        format: json
+
+  # -- instance profiles -----------------------------------------------------
+
+  InstanceProfile:
+    title: Instance Profiles
+    id: Arn
+    label: InstanceProfileName
+    list: {op: ListInstanceProfiles, items: InstanceProfiles}
+    lookup:
+      pattern: '^arn:aws[a-z-]*:iam::\d+:instance-profile/'
+      params: {}
+      match: {Arn: $id}
+    columns:
+      Name: InstanceProfileName
+      Path: Path
+      Roles: Roles[].RoleName
+      Created: CreateDate
+    relations:
+      Roles:     {to: Role, key: R, match: {Arn: "$.Roles[].Arn"}}
+      # DescribeInstances' iam-instance-profile.arn filter would do, but a join
+      # keeps the demo (moto) working.
+      Instances: {to: ec2.Instance, key: i, match: {IamInstanceProfile.Arn: $.Arn}}
+    tags:
+      op: ListInstanceProfileTags
+      params: {InstanceProfileName: $.InstanceProfileName}
+      items: Tags

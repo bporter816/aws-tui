@@ -1,0 +1,340 @@
+# ECS: clusters, services, tasks, container instances, task definitions.
+# Links out to ELB target groups, EC2 networking and instances, IAM roles and
+# CloudWatch Logs.
+#
+# ECS list calls return bare ARNs; the `describe:` step expands them through
+# the matching Describe* call, `batch` ARNs at a time.
+#
+# Task definitions are like KMS keys: the revision list is bare ARNs (one
+# DescribeTaskDefinition per revision would be far too many calls), so Enter
+# on a revision opens TaskDefinitionDetail, the full definition and the target
+# of links from services, tasks and `:` jumps.
+service: ecs
+title: ECS
+tags:
+  op: ListTagsForResource
+  params: {resourceArn: $id}
+  items: "tags[].{Key: key, Value: value}"
+
+resources:
+  Cluster:
+    title: Clusters
+    id: clusterArn
+    label: clusterName
+    list:
+      op: ListClusters
+      items: clusterArns
+      describe:
+        op: DescribeClusters
+        ids: clusters
+        batch: 100
+        params: {include: [SETTINGS, STATISTICS]}
+        items: clusters
+    enter: Services
+    lookup:
+      pattern: '^arn:aws[a-z-]*:ecs:[^:]+:\d+:cluster/[^/]+$'
+      params: {}
+      match: {clusterArn: $id}
+    columns:
+      Name: clusterName
+      Status: title(status)
+      Services: activeServicesCount
+      Running: runningTasksCount
+      Pending: pendingTasksCount
+      Container Instances: registeredContainerInstancesCount
+      Capacity Providers: capacityProviders
+      Container Insights: "settings[?name=='containerInsights'].value | [0]"
+    relations:
+      Services:            {to: Service, key: s, params: {cluster: $.clusterArn}}
+      Tasks:               {to: Task, key: T, params: {cluster: $.clusterArn}}
+      Stopped Tasks:       {to: Task, key: X, params: {cluster: $.clusterArn, desiredStatus: STOPPED}}
+      Container Instances: {to: ContainerInstance, key: c, params: {cluster: $.clusterArn}}
+    tags: true
+
+  Service:
+    title: Services
+    root: false
+    id: serviceArn
+    label: serviceName
+    list:
+      op: ListServices
+      items: serviceArns
+      describe:
+        op: DescribeServices
+        ids: services
+        batch: 10
+        params: {"cluster?": $ctx.cluster}
+        items: services
+    enter: Tasks
+    lookup:
+      pattern: '^arn:aws[a-z-]*:ecs:[^:]+:\d+:service/(?P<cluster>[^/]+)/(?P<name>[^/]+)$'
+      params: {cluster: $ctx.cluster}
+      match: {serviceName: $ctx.name}
+    columns:
+      Name: serviceName
+      Status: title(status)
+      Desired: desiredCount
+      Running: runningCount
+      Pending: pendingCount
+      Task Definition: basename(taskDefinition)
+      Launch Type: "launchType || join(', ', capacityProviderStrategy[].capacityProvider)"
+      Scheduling: title(schedulingStrategy)
+      Rollout: "deployments[?status=='PRIMARY'].rolloutState | [0]"
+    relations:
+      # A service's tasks are in the group "service:<name>". The match is
+      # redundant on AWS, but moto (the demo) ignores serviceName.
+      Tasks:
+        to: Task
+        key: T
+        params: {cluster: $.clusterArn, serviceName: $.serviceName}
+        match: &service_group {group: "$.join(':', ['service', serviceName])"}
+      Stopped Tasks:
+        to: Task
+        key: X
+        params: {cluster: $.clusterArn, serviceName: $.serviceName, desiredStatus: STOPPED}
+        match: *service_group
+      Task Definition: {to: TaskDefinitionDetail, key: D, params: {taskDefinition: $.taskDefinition}}
+      Deployments:     {to: Deployment, key: p, params: {cluster: $.clusterArn, services: [$.serviceArn]}}
+      Events:          {to: ServiceEvent, key: e, params: {cluster: $.clusterArn, services: [$.serviceArn]}}
+      Cluster:         {to: Cluster, key: C, match: {clusterArn: $.clusterArn}}
+      Target Groups:   {to: elbv2.TargetGroup, key: b, params: {TargetGroupArns: "$.loadBalancers[].targetGroupArn"}}
+      # awsvpc network mode only; greyed out otherwise.
+      Subnets:         {to: ec2.Subnet, key: n, params: {SubnetIds: $.networkConfiguration.awsvpcConfiguration.subnets}}
+      Security Groups: {to: ec2.SecurityGroup, key: G, params: {GroupIds: $.networkConfiguration.awsvpcConfiguration.securityGroups}}
+      # The service-linked role is the usual case; roleArn is only set for a custom one.
+      Service Role:    {to: iam.Role, key: R, match: {Arn: $.roleArn}}
+    tags: true
+
+  # Read from the service itself (DescribeServices), so they're always current.
+  Deployment:
+    title: Deployments
+    root: false
+    id: id
+    label: id
+    list: {op: DescribeServices, items: "services[0].deployments"}
+    columns:
+      ID: id
+      Status: title(status)
+      Rollout: title(rolloutState)
+      Task Definition: basename(taskDefinition)
+      Desired: desiredCount
+      Running: runningCount
+      Pending: pendingCount
+      Failed: failedTasks
+      Created: createdAt
+      Updated: updatedAt
+    relations:
+      Task Definition: {to: TaskDefinitionDetail, key: D, params: {taskDefinition: $.taskDefinition}}
+
+  ServiceEvent:
+    title: Events
+    root: false
+    id: id
+    label: createdAt
+    list: {op: DescribeServices, items: "services[0].events"}
+    columns:
+      Time: createdAt
+      Message: message
+
+  Task:
+    title: Tasks
+    root: false
+    id: taskArn
+    label: basename(taskArn)
+    list:
+      op: ListTasks
+      items: taskArns
+      describe:
+        op: DescribeTasks
+        ids: tasks
+        batch: 100
+        params: {"cluster?": $ctx.cluster}
+        items: tasks
+    enter: Containers
+    lookup:
+      # running tasks only: ListTasks can't list one task by ARN
+      pattern: '^arn:aws[a-z-]*:ecs:[^:]+:\d+:task/(?P<cluster>[^/]+)/[^/]+$'
+      params: {cluster: $ctx.cluster}
+      match: {taskArn: $id}
+    columns:
+      ID: basename(taskArn)
+      Group: group
+      Status: title(lastStatus)
+      Desired: title(desiredStatus)
+      Health: title(healthStatus)
+      Task Definition: basename(taskDefinitionArn)
+      Launch Type: title(launchType)
+      CPU: cpu
+      Memory: memory
+      AZ: availabilityZone
+      Started: startedAt
+      Stopped Reason: stoppedReason
+    relations:
+      Containers:         {to: Container, key: o, params: {cluster: $.clusterArn, tasks: [$.taskArn]}}
+      Task Definition:    {to: TaskDefinitionDetail, key: D, params: {taskDefinition: $.taskDefinitionArn}}
+      Cluster:            {to: Cluster, key: C, match: {clusterArn: $.clusterArn}}
+      # A service's tasks are in the group "service:<name>".
+      Service:
+        to: Service
+        key: s
+        when: "starts_with(group || '', 'service:')"
+        params: {cluster: $.clusterArn}
+        match: {"join(':', ['service', serviceName])": $.group}
+      Container Instance:
+        to: ContainerInstance
+        key: c
+        params: {cluster: $.clusterArn}
+        match: {containerInstanceArn: $.containerInstanceArn}
+      # awsvpc tasks carry their ENI's subnet in the attachment details.
+      Subnet:
+        to: ec2.Subnet
+        key: n
+        params: {SubnetIds: "$.attachments[].details[?name=='subnetId'].value[]"}
+    tags: true
+
+  Container:
+    title: Containers
+    root: false
+    id: containerArn
+    label: name
+    list: {op: DescribeTasks, items: "tasks[0].containers"}
+    columns:
+      Name: name
+      Image: image
+      Status: title(lastStatus)
+      Health: title(healthStatus)
+      Exit Code: exitCode
+      Reason: reason
+      CPU: cpu
+      Memory: memory
+      Ports: "networkBindings[].join(':', [to_string(hostPort), to_string(containerPort)])"
+
+  ContainerInstance:
+    title: Container Instances
+    root: false
+    id: containerInstanceArn
+    label: "ec2InstanceId || basename(containerInstanceArn)"
+    list:
+      op: ListContainerInstances
+      items: containerInstanceArns
+      describe:
+        op: DescribeContainerInstances
+        ids: containerInstances
+        batch: 100
+        params: {"cluster?": $ctx.cluster}
+        items: containerInstances
+    columns:
+      ID: basename(containerInstanceArn)
+      EC2 Instance: ec2InstanceId
+      Status: title(status)
+      Agent Connected: agentConnected
+      Running: runningTasksCount
+      Pending: pendingTasksCount
+      Agent: versionInfo.agentVersion
+      Capacity Provider: capacityProviderName
+      Registered: registeredAt
+    relations:
+      Tasks:        {to: Task, key: T, params: {cluster: $ctx.cluster, containerInstance: $.containerInstanceArn}}
+      EC2 Instance: {to: ec2.Instance, key: i, params: {InstanceIds: [$.ec2InstanceId]}}
+    tags: true
+
+  TaskDefinitionFamily:
+    title: Task Definitions
+    id: family
+    list:
+      op: ListTaskDefinitionFamilies
+      params: {status: ACTIVE}
+      items: "families[].{family: @}"
+    enter: Revisions
+    columns:
+      Family: family
+    relations:
+      # familyPrefix is a prefix ("web" also lists "web-worker"), hence the match.
+      Revisions:
+        to: TaskDefinition
+        key: v
+        params: {familyPrefix: $.family, sort: DESC}
+        match: {family: $.family}
+
+  TaskDefinition:
+    title: Revisions
+    root: false
+    id: taskDefinitionArn
+    label: basename(taskDefinitionArn)
+    list:
+      op: ListTaskDefinitions
+      items: "taskDefinitionArns[].{taskDefinitionArn: @, family: split(basename(@), ':')[0], revision: split(basename(@), ':')[1]}"
+    enter: Definition
+    columns:
+      Revision: revision
+      Family: family
+      ARN: taskDefinitionArn
+    relations:
+      Definition: {to: TaskDefinitionDetail, key: D, params: {taskDefinition: $.taskDefinitionArn}, crumb: item}
+
+  # One revision, through DescribeTaskDefinition: the target of links and `:` jumps.
+  TaskDefinitionDetail:
+    title: Task Definition
+    root: false
+    id: taskDefinitionArn
+    label: "join(':', [family, to_string(revision)])"
+    list: {op: DescribeTaskDefinition, items: "[taskDefinition]"}
+    enter: JSON
+    lookup:
+      pattern: '^arn:aws[a-z-]*:ecs:[^:]+:\d+:task-definition/[^:/]+:\d+$'
+      params: {taskDefinition: $id}
+    columns:
+      Family: family
+      Revision: revision
+      Status: title(status)
+      CPU: cpu
+      Memory: memory
+      Network Mode: networkMode
+      Requires: requiresCompatibilities
+      Containers: "length(containerDefinitions)"
+      Registered: registeredAt
+    relations:
+      Container Definitions: {to: ContainerDefinition, key: o, params: {taskDefinition: $.taskDefinitionArn}}
+      Revisions:       {to: TaskDefinition, key: v, params: {familyPrefix: $.family, sort: DESC}, match: {family: $.family}}
+      Task Role:       {to: iam.Role, key: R, match: {Arn: $.taskRoleArn}}
+      Execution Role:  {to: iam.Role, key: E, match: {Arn: $.executionRoleArn}}
+      # Containers using the awslogs driver name their group in the options.
+      Log Groups:
+        to: logs.LogGroup
+        key: L
+        match: {logGroupName: "$.containerDefinitions[].logConfiguration.options.\"awslogs-group\""}
+    documents:
+      JSON:
+        key: J
+        path: "@"
+        format: json
+    tags: true
+
+  ContainerDefinition:
+    title: Container Definitions
+    root: false
+    id: name
+    list: {op: DescribeTaskDefinition, items: "taskDefinition.containerDefinitions"}
+    columns:
+      Name: name
+      Image: image
+      Essential: essential
+      CPU: cpu
+      Memory: "memory || memoryReservation"
+      Ports: "portMappings[].join('/', [to_string(containerPort), protocol || 'tcp'])"
+      Log Driver: logConfiguration.logDriver
+      Log Group: "logConfiguration.options.\"awslogs-group\""
+    relations:
+      Log Streams:
+        to: logs.LogStream
+        key: L
+        when: "logConfiguration.logDriver == 'awslogs'"
+        params:
+          logGroupName: "$.logConfiguration.options.\"awslogs-group\""
+          "logStreamNamePrefix?": "$.logConfiguration.options.\"awslogs-stream-prefix\""
+    documents:
+      Environment:
+        key: E
+        when: environment
+        path: environment
+        format: json

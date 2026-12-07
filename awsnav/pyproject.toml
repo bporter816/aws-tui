@@ -1,0 +1,31 @@
+[project]
+name = "awsnav"
+version = "0.1.0"
+description = "Spec-driven AWS resource browser TUI"
+requires-python = ">=3.11"
+dependencies = [
+    "boto3>=1.35",
+    "textual[syntax]>=1.0",
+    "pyyaml>=6.0",
+    "jmespath>=1.0",
+]
+
+[project.scripts]
+awsnav = "awsnav.__main__:main"
+
+[project.optional-dependencies]
+demo = [
+    "moto[awslambda,ec2,elbv2,iam,logs,s3,sqs]>=5",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

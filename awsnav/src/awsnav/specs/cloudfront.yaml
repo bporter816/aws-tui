@@ -1,0 +1,300 @@
+# CloudFront: distributions with their origins, cache behaviors and
+# invalidations; functions, origin access controls and the three policy types.
+# Links out to ACM (the viewer certificate), S3 (bucket origins), ELB (load
+# balancer origins); and back from each of them.
+#
+# CloudFront is global: boto3 sends it to cloudfront.amazonaws.com from any
+# region. Its certificates and Lambda@Edge functions live in us-east-1, so
+# those links only resolve when the session's region is us-east-1.
+#
+# Lists come back as {Quantity, Items}, and Items is left out when there are
+# none, hence the `|| []` on every list.
+service: cloudfront
+title: CloudFront
+tags:
+  op: ListTagsForResource
+  params: {Resource: $.ARN}
+  items: "Tags.Items || `[]`"
+
+resources:
+  Distribution:
+    title: Distributions
+    id: Id
+    label: "Aliases.Items[0] || DomainName"
+    list: {op: ListDistributions, items: "DistributionList.Items || `[]`"}
+    enter: Details
+    lookup:
+      pattern: '^arn:aws[a-z-]*:cloudfront::\d+:distribution/(?P<id>[A-Z0-9]+)$'
+      params: {}
+      match: {Id: $ctx.id}
+    columns:
+      ID: Id
+      Domain: DomainName
+      Aliases: Aliases.Items
+      Status: Status
+      Enabled: Enabled
+      Origins: "Origins.Items[].DomainName"
+      Price Class: PriceClass
+      Comment: Comment
+      Modified: LastModifiedTime
+    relations:
+      Origins:       {to: Origin, key: o, params: {Id: $.Id}}
+      Behaviors:     {to: CacheBehavior, key: B, params: {Id: $.Id}}
+      Invalidations: {to: Invalidation, key: i, params: {DistributionId: $.Id}}
+      Certificate:
+        to: acm.CertificateDetail
+        key: C
+        params: {CertificateArn: $.ViewerCertificate.ACMCertificateArn}
+      Origin Access Controls:
+        to: OriginAccessControl
+        key: O
+        match: {Id: "$.Origins.Items[?OriginAccessControlId].OriginAccessControlId"}
+      Functions:
+        to: Function
+        key: F
+        match:
+          FunctionMetadata.FunctionARN: "$.[DefaultCacheBehavior, CacheBehaviors.Items[]][].FunctionAssociations.Items[].FunctionARN"
+      # Origins whose domain is a bucket endpoint (bucket.s3.region.amazonaws.com,
+      # bucket.s3-website-region.amazonaws.com, ...).
+      Buckets:
+        to: s3.Bucket
+        key: b
+        match: {Name: "$.Origins.Items[?contains(DomainName, '.s3')].split(DomainName, '.s3')[0]"}
+      Load Balancers:
+        to: elbv2.LoadBalancer
+        key: L
+        match: {DNSName: "$.Origins.Items[?contains(DomainName, '.elb.amazonaws.com')].DomainName"}
+    documents:
+      Config:
+        key: J
+        op: GetDistributionConfig
+        params: {Id: $.Id}
+        path: DistributionConfig
+        format: json
+    panels:
+      Details:
+        key: c
+        op: GetDistribution
+        params: {Id: $.Id}
+        rows:
+          ARN:                     {path: Distribution.ARN}
+          Domain:                  {path: Distribution.DomainName}
+          Aliases:                 {path: Distribution.DistributionConfig.Aliases.Items, default: none}
+          Status:                  {path: Distribution.Status}
+          Enabled:                 {path: Distribution.DistributionConfig.Enabled}
+          Comment:                 {path: Distribution.DistributionConfig.Comment}
+          Default Root Object:     {path: Distribution.DistributionConfig.DefaultRootObject}
+          HTTP Version:            {path: Distribution.DistributionConfig.HttpVersion}
+          IPv6:                    {path: Distribution.DistributionConfig.IsIPV6Enabled}
+          Price Class:             {path: Distribution.DistributionConfig.PriceClass}
+          Certificate:             {path: "Distribution.DistributionConfig.ViewerCertificate.[ACMCertificateArn, IAMCertificateId][?@] | [0]", default: CloudFront default}
+          SSL Support:             {path: Distribution.DistributionConfig.ViewerCertificate.SSLSupportMethod}
+          Minimum TLS:             {path: Distribution.DistributionConfig.ViewerCertificate.MinimumProtocolVersion}
+          Web ACL:                 {path: Distribution.DistributionConfig.WebACLId, default: none}
+          Geo Restriction:         {path: "Distribution.DistributionConfig.Restrictions.GeoRestriction.[RestrictionType, join(', ', Items || `[]`)][?@] | join(': ', @)"}
+          Logging:                 {path: "Distribution.DistributionConfig.Logging.Enabled && join('', [Distribution.DistributionConfig.Logging.Bucket, '/', Distribution.DistributionConfig.Logging.Prefix]) || 'off'"}
+          Origins:                 {path: "Distribution.DistributionConfig.Origins.Quantity"}
+          Origin Groups:           {path: "Distribution.DistributionConfig.OriginGroups.Quantity"}
+          Behaviors:               {path: "sum([`1`, Distribution.DistributionConfig.CacheBehaviors.Quantity])"}
+          Custom Error Responses:  {path: "Distribution.DistributionConfig.CustomErrorResponses.Items[].join(' → ', [to_string(ErrorCode), ResponsePagePath || '', ResponseCode || ''])", default: none}
+          Staging:                 {path: Distribution.DistributionConfig.Staging}
+          Continuous Deployment:   {path: Distribution.DistributionConfig.ContinuousDeploymentPolicyId}
+          Invalidations Running:   {path: Distribution.InProgressInvalidationBatches}
+          Modified:                {path: Distribution.LastModifiedTime}
+          ETag:                    {path: ETag}
+    tags: true
+
+  # One row per origin, from GetDistribution. Items carry no distribution ID:
+  # links back read it from $ctx.Id.
+  Origin:
+    title: Origins
+    root: false
+    id: Id
+    list: {op: GetDistribution, items: "Distribution.DistributionConfig.Origins.Items"}
+    columns:
+      ID: Id
+      Domain: DomainName
+      Path: OriginPath
+      Type: "S3OriginConfig && 'S3' || VpcOriginConfig && 'VPC' || 'Custom'"
+      Protocol: CustomOriginConfig.OriginProtocolPolicy
+      OAC: OriginAccessControlId
+      Shield: OriginShield.Enabled
+    relations:
+      Distribution: {to: Distribution, key: D, match: {Id: $ctx.Id}}
+      Behaviors:    {to: CacheBehavior, key: B, params: {Id: $ctx.Id}, match: {TargetOriginId: $.Id}}
+      Bucket:
+        to: s3.Bucket
+        key: b
+        match: {Name: "$.split(DomainName, '.s3')[0]"}
+        when: "contains(DomainName, '.s3')"
+      Load Balancer:
+        to: elbv2.LoadBalancer
+        key: L
+        match: {DNSName: $.DomainName}
+        when: "contains(DomainName, '.elb.amazonaws.com')"
+      Origin Access Control: {to: OriginAccessControl, key: O, match: {Id: $.OriginAccessControlId}}
+
+  # The ordered behaviors, then the default one (which CloudFront evaluates last).
+  CacheBehavior:
+    title: Behaviors
+    root: false
+    id: PathPattern
+    list:
+      op: GetDistribution
+      items: "[Distribution.DistributionConfig.CacheBehaviors.Items || `[]`, [merge(Distribution.DistributionConfig.DefaultCacheBehavior, {PathPattern: 'Default (*)'})]][]"
+    columns:
+      Path: PathPattern
+      Origin: TargetOriginId
+      Viewer Protocol: ViewerProtocolPolicy
+      Methods: AllowedMethods.Items
+      Cache Policy: CachePolicyId
+      Origin Request Policy: OriginRequestPolicyId
+      Response Headers Policy: ResponseHeadersPolicyId
+      Functions: "FunctionAssociations.Items[].EventType"
+      Lambda@Edge: "LambdaFunctionAssociations.Items[].EventType"
+      Compress: Compress
+    relations:
+      Distribution: {to: Distribution, key: D, match: {Id: $ctx.Id}}
+      Origin:       {to: Origin, key: o, params: {Id: $ctx.Id}, match: {Id: $.TargetOriginId}}
+      Cache Policy:           {to: CachePolicy, key: p, match: {Id: $.CachePolicyId}}
+      Origin Request Policy:  {to: OriginRequestPolicy, key: P, match: {Id: $.OriginRequestPolicyId}}
+      Response Headers Policy: {to: ResponseHeadersPolicy, key: H, match: {Id: $.ResponseHeadersPolicyId}}
+      Functions:
+        to: Function
+        key: F
+        match: {FunctionMetadata.FunctionARN: "$.FunctionAssociations.Items[].FunctionARN"}
+
+  Invalidation:
+    title: Invalidations
+    root: false
+    id: Id
+    list: {op: ListInvalidations, items: "InvalidationList.Items || `[]`"}
+    enter: Paths
+    columns:
+      ID: Id
+      Status: Status
+      Created: CreateTime
+    relations:
+      Distribution: {to: Distribution, key: D, match: {Id: $ctx.DistributionId}}
+    documents:
+      Paths:
+        key: p
+        op: GetInvalidation
+        params: {DistributionId: $ctx.DistributionId, Id: $.Id}
+        path: "lines(Invalidation.InvalidationBatch.Paths.Items || `[]`)"
+
+  # ListFunctions returns each function once per stage (DEVELOPMENT and LIVE).
+  Function:
+    title: Functions
+    id: "join(':', [Name, FunctionMetadata.Stage])"
+    label: Name
+    list: {op: ListFunctions, items: "FunctionList.Items || `[]`"}
+    enter: Code
+    lookup:
+      pattern: '^arn:aws[a-z-]*:cloudfront::\d+:function/(?P<name>[^/]+)$'
+      params: {}
+      match: {Name: $ctx.name}
+    columns:
+      Name: Name
+      Stage: title(FunctionMetadata.Stage)
+      Status: title(Status)
+      Runtime: FunctionConfig.Runtime
+      Comment: FunctionConfig.Comment
+      Modified: FunctionMetadata.LastModifiedTime
+    relations:
+      Distributions:
+        to: Distribution
+        key: D
+        match:
+          "[DefaultCacheBehavior, CacheBehaviors.Items[]][].FunctionAssociations.Items[].FunctionARN": $.FunctionMetadata.FunctionARN
+    documents:
+      Code:
+        key: s
+        op: GetFunction
+        params: {Name: $.Name, Stage: $.FunctionMetadata.Stage}
+        path: FunctionCode
+        filename: "join('', [Name, '.js'])"
+        format: auto
+
+  OriginAccessControl:
+    title: Origin Access Controls
+    id: Id
+    label: Name
+    list: {op: ListOriginAccessControls, items: "OriginAccessControlList.Items || `[]`"}
+    columns:
+      Name: Name
+      ID: Id
+      Origin Type: OriginAccessControlOriginType
+      Signing: SigningBehavior
+      Protocol: SigningProtocol
+      Description: Description
+    relations:
+      Distributions:
+        to: Distribution
+        key: D
+        match: {"Origins.Items[].OriginAccessControlId": $.Id}
+
+  # The three policy types list AWS-managed and custom policies together.
+  CachePolicy:
+    title: Cache Policies
+    id: Id
+    label: CachePolicyConfig.Name
+    list: {op: ListCachePolicies, items: "CachePolicyList.Items[].merge(CachePolicy, {Type: Type}) || `[]`"}
+    columns:
+      Name: CachePolicyConfig.Name
+      Type: title(Type)
+      Min TTL: CachePolicyConfig.MinTTL
+      Default TTL: CachePolicyConfig.DefaultTTL
+      Max TTL: CachePolicyConfig.MaxTTL
+      Headers: CachePolicyConfig.ParametersInCacheKeyAndForwardedToOrigin.HeadersConfig.HeaderBehavior
+      Cookies: CachePolicyConfig.ParametersInCacheKeyAndForwardedToOrigin.CookiesConfig.CookieBehavior
+      Query Strings: CachePolicyConfig.ParametersInCacheKeyAndForwardedToOrigin.QueryStringsConfig.QueryStringBehavior
+      Comment: CachePolicyConfig.Comment
+    relations:
+      Distributions:
+        to: Distribution
+        key: D
+        match: {"[DefaultCacheBehavior.CachePolicyId, CacheBehaviors.Items[].CachePolicyId][]": $.Id}
+    documents:
+      Config: {key: J, path: CachePolicyConfig, format: json}
+
+  OriginRequestPolicy:
+    title: Origin Request Policies
+    id: Id
+    label: OriginRequestPolicyConfig.Name
+    list: {op: ListOriginRequestPolicies, items: "OriginRequestPolicyList.Items[].merge(OriginRequestPolicy, {Type: Type}) || `[]`"}
+    columns:
+      Name: OriginRequestPolicyConfig.Name
+      Type: title(Type)
+      Headers: OriginRequestPolicyConfig.HeadersConfig.HeaderBehavior
+      Cookies: OriginRequestPolicyConfig.CookiesConfig.CookieBehavior
+      Query Strings: OriginRequestPolicyConfig.QueryStringsConfig.QueryStringBehavior
+      Comment: OriginRequestPolicyConfig.Comment
+    relations:
+      Distributions:
+        to: Distribution
+        key: D
+        match: {"[DefaultCacheBehavior.OriginRequestPolicyId, CacheBehaviors.Items[].OriginRequestPolicyId][]": $.Id}
+    documents:
+      Config: {key: J, path: OriginRequestPolicyConfig, format: json}
+
+  ResponseHeadersPolicy:
+    title: Response Headers Policies
+    id: Id
+    label: ResponseHeadersPolicyConfig.Name
+    list: {op: ListResponseHeadersPolicies, items: "ResponseHeadersPolicyList.Items[].merge(ResponseHeadersPolicy, {Type: Type}) || `[]`"}
+    columns:
+      Name: ResponseHeadersPolicyConfig.Name
+      Type: title(Type)
+      CORS: "ResponseHeadersPolicyConfig.CorsConfig != `null`"
+      Security Headers: "ResponseHeadersPolicyConfig.SecurityHeadersConfig != `null`"
+      Custom Headers: "ResponseHeadersPolicyConfig.CustomHeadersConfig.Items[].Header"
+      Removed Headers: "ResponseHeadersPolicyConfig.RemoveHeadersConfig.Items[].Header"
+      Comment: ResponseHeadersPolicyConfig.Comment
+    relations:
+      Distributions:
+        to: Distribution
+        key: D
+        match: {"[DefaultCacheBehavior.ResponseHeadersPolicyId, CacheBehaviors.Items[].ResponseHeadersPolicyId][]": $.Id}
+    documents:
+      Config: {key: J, path: ResponseHeadersPolicyConfig, format: json}

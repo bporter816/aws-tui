@@ -1,0 +1,230 @@
+# Lambda: functions, versions, aliases, triggers, layers. Links out to EC2 (VPC
+# networking) and CloudWatch Logs, and back in from both.
+service: lambda
+title: Lambda
+tags:
+  op: ListTags
+  params: {Resource: $.FunctionArn}
+  items: Tags  # a {key: value} map, not a Key/Value list
+
+resources:
+  Function:
+    title: Functions
+    id: FunctionArn
+    label: FunctionName
+    list: {op: ListFunctions, items: Functions}
+    lookup:
+      pattern: '^arn:aws[a-z-]*:lambda:[^:]+:\d+:function:(?P<name>[^:]+)$'
+      params: {}
+      match: {FunctionName: $ctx.name}
+    columns:
+      Name: FunctionName
+      Runtime: "Runtime || PackageType"
+      Memory (MB): MemorySize
+      Timeout (s): Timeout
+      Code Size: human_size(CodeSize)
+      Arch: Architectures
+      Layers: "length(Layers || `[]`)"
+      Last Modified: LastModified
+      Description: Description
+    relations:
+      Versions:        {to: Version, key: V, params: {FunctionName: $.FunctionName}}
+      Aliases:         {to: Alias, key: A, params: {FunctionName: $.FunctionName}}
+      Triggers:        {to: EventSourceMapping, key: e, params: {FunctionName: $.FunctionName}}
+      # Functions log to /aws/lambda/<name> unless LoggingConfig says otherwise.
+      Log Streams:
+        to: logs.LogStream
+        key: L
+        params:
+          logGroupName: "$.LoggingConfig.LogGroup || join('', ['/aws/lambda/', FunctionName])"
+          orderBy: LastEventTime
+          descending: true
+      # Unavailable (greyed out) for functions outside a VPC: their VpcConfig is empty.
+      VPC:             {to: ec2.Vpc, key: v, params: {VpcIds: [$.VpcConfig.VpcId]}}
+      Subnets:         {to: ec2.Subnet, key: s, params: {SubnetIds: $.VpcConfig.SubnetIds}}
+      Security Groups: {to: ec2.SecurityGroup, key: G, params: {GroupIds: $.VpcConfig.SecurityGroupIds}}
+      Execution Role:  {to: iam.Role, key: R, match: {Arn: $.Role}}
+      # Unavailable for functions using the default AWS-managed key.
+      KMS Key:         {to: kms.KeyDetail, key: K, params: {KeyId: $.KMSKeyArn}}
+    documents:
+      Resource Policy:
+        key: p
+        op: GetPolicy
+        params: {FunctionName: $.FunctionName}
+        path: Policy
+        format: json
+        empty_on: [ResourceNotFoundException]
+      Environment:
+        key: E
+        when: Environment.Variables
+        path: Environment.Variables
+        format: json
+    panels:
+      Configuration:
+        key: c
+        op: GetFunction
+        params: {FunctionName: $.FunctionName}
+        rows:
+          State:                  {path: Configuration.State}
+          State Reason:           {path: Configuration.StateReason}
+          Last Update:            {path: Configuration.LastUpdateStatus}
+          Handler:                {path: Configuration.Handler}
+          Runtime:                {path: Configuration.Runtime}
+          Package Type:           {path: Configuration.PackageType}
+          Image:                  {path: Code.ImageUri}
+          Architectures:          {path: Configuration.Architectures}
+          Memory (MB):            {path: Configuration.MemorySize}
+          Ephemeral Storage (MB): {path: Configuration.EphemeralStorage.Size}
+          Timeout (s):            {path: Configuration.Timeout}
+          Role:                   {path: Configuration.Role}
+          Tracing:                {path: Configuration.TracingConfig.Mode}
+          SnapStart:              {path: Configuration.SnapStart.ApplyOn}
+          KMS Key:                {path: Configuration.KMSKeyArn}
+          Dead Letter Target:     {path: Configuration.DeadLetterConfig.TargetArn}
+          Log Format:             {path: Configuration.LoggingConfig.LogFormat}
+          Log Group:              {path: "Configuration.LoggingConfig.LogGroup || join('', ['/aws/lambda/', Configuration.FunctionName])"}
+          Code SHA-256:           {path: Configuration.CodeSha256}
+          Reserved Concurrency:
+            op: GetFunctionConcurrency
+            path: ReservedConcurrentExecutions
+            default: unreserved
+          Function URL:
+            op: GetFunctionUrlConfig
+            path: FunctionUrl
+            default: none
+            empty_on: [ResourceNotFoundException]
+          Function URL Auth:
+            op: GetFunctionUrlConfig
+            path: AuthType
+            empty_on: [ResourceNotFoundException]
+          Async Max Retries:
+            op: GetFunctionEventInvokeConfig
+            path: MaximumRetryAttempts
+            default: "2 (default)"
+            empty_on: [ResourceNotFoundException]
+          Async Max Event Age (s):
+            op: GetFunctionEventInvokeConfig
+            path: MaximumEventAgeInSeconds
+            default: "21600 (default)"
+            empty_on: [ResourceNotFoundException]
+          Async On Failure:
+            op: GetFunctionEventInvokeConfig
+            path: DestinationConfig.OnFailure.Destination
+            empty_on: [ResourceNotFoundException]
+          Async On Success:
+            op: GetFunctionEventInvokeConfig
+            path: DestinationConfig.OnSuccess.Destination
+            empty_on: [ResourceNotFoundException]
+    tags: true
+
+  Version:
+    title: Versions
+    root: false
+    id: FunctionArn
+    label: Version
+    list: {op: ListVersionsByFunction, items: Versions}
+    lookup:
+      pattern: '^arn:aws[a-z-]*:lambda:[^:]+:\d+:function:(?P<name>[^:]+):(?P<version>\d+|\$LATEST)$'
+      params: {FunctionName: $ctx.name}
+      match: {Version: $ctx.version}
+    columns:
+      Version: Version
+      Description: Description
+      Runtime: "Runtime || PackageType"
+      Code Size: human_size(CodeSize)
+      Code SHA-256: CodeSha256
+      Last Modified: LastModified
+    relations:
+      Aliases:  {to: Alias, key: A, params: {FunctionName: $ctx.FunctionName, FunctionVersion: $.Version}}
+      Function: {to: Function, key: f, match: {FunctionName: $ctx.FunctionName}}
+    documents:
+      Environment:
+        key: E
+        when: Environment.Variables
+        path: Environment.Variables
+        format: json
+
+  Alias:
+    title: Aliases
+    root: false
+    id: AliasArn
+    label: Name
+    list: {op: ListAliases, items: Aliases}
+    lookup:
+      pattern: '^arn:aws[a-z-]*:lambda:[^:]+:\d+:function:(?P<name>[^:]+):(?P<alias>[A-Za-z_][A-Za-z0-9_-]*)$'
+      params: {FunctionName: $ctx.name}
+      match: {Name: $ctx.alias}
+    columns:
+      Name: Name
+      Version: FunctionVersion
+      Weighted Versions: RoutingConfig.AdditionalVersionWeights
+      Description: Description
+    relations:
+      Version:  {to: Version, key: V, params: {FunctionName: $ctx.FunctionName}, match: {Version: $.FunctionVersion}}
+      Function: {to: Function, key: f, match: {FunctionName: $ctx.FunctionName}}
+    documents:
+      Resource Policy:
+        key: p
+        op: GetPolicy
+        params: {FunctionName: $ctx.FunctionName, Qualifier: $.Name}
+        path: Policy
+        format: json
+        empty_on: [ResourceNotFoundException]
+
+  EventSourceMapping:
+    title: Event Source Mappings
+    id: UUID
+    label: "EventSourceArn || UUID"
+    list: {op: ListEventSourceMappings, items: EventSourceMappings}
+    columns:
+      UUID: UUID
+      Source: EventSourceArn
+      Function: FunctionArn
+      State: State
+      Batch Size: BatchSize
+      Last Result: LastProcessingResult
+    relations:
+      Function: {to: Function, key: f, match: {FunctionArn: $.FunctionArn}}
+      # A stream ARN is arn:...:table/<name>/stream/<label>.
+      DynamoDB Table:
+        to: dynamodb.TableDetail
+        key: T
+        when: "contains(EventSourceArn || '', ':dynamodb:')"
+        params: {TableName: "$.split(EventSourceArn, '/')[1]"}
+
+  Layer:
+    title: Layers
+    id: LayerArn
+    label: LayerName
+    list: {op: ListLayers, items: Layers}
+    enter: Versions
+    columns:
+      Name: LayerName
+      Latest: LatestMatchingVersion.Version
+      Runtimes: LatestMatchingVersion.CompatibleRuntimes
+      Architectures: LatestMatchingVersion.CompatibleArchitectures
+      Created: LatestMatchingVersion.CreatedDate
+      Description: LatestMatchingVersion.Description
+    relations:
+      Versions: {to: LayerVersion, key: V, params: {LayerName: $.LayerName}}
+
+  LayerVersion:
+    title: Layer Versions
+    root: false
+    id: LayerVersionArn
+    label: "to_string(Version)"
+    list: {op: ListLayerVersions, items: LayerVersions}
+    lookup:
+      pattern: '^arn:aws[a-z-]*:lambda:[^:]+:\d+:layer:(?P<name>[^:]+):\d+$'
+      params: {LayerName: $ctx.name}
+      match: {LayerVersionArn: $id}
+    columns:
+      Version: Version
+      Runtimes: CompatibleRuntimes
+      Architectures: CompatibleArchitectures
+      Created: CreatedDate
+      License: LicenseInfo
+      Description: Description
+    relations:
+      # Reverse reference: which functions use this exact layer version?
+      Functions: {to: Function, key: f, match: {"Layers[].Arn": $.LayerVersionArn}}
